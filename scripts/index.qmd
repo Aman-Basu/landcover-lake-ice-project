@@ -1,12 +1,17 @@
 ---
-title: "Lake ice phenology with regional and local scale modeling"
+title: "Land cover, climate and lake ice phenology"
 author: "Aman Basu"
-format: html
+format:
+  html:
+    toc: true
+    toc-depth: 3
 ---
 
 # Introduction
 
-This script includes codes for regional and local-scale modeling of lake ice phenology. The regional analysis involves data manipulation, exploratory data analysis, and statistical testing to identify trends and variability in lake ice phenology across various regions. Local-scale modeling uses machine learning algorithms to develop a model to understand important drivers of ice phenology.
+This script contains the analyses for the article "Elucidating the influence of land cover on ice phenology across lakes in the northern contiguous United States". It starts with compiled ice phenology data for 2,705 lakes (`data/ice_phenology_all.csv`) and lake-level datasets of land cover, climate, and lake characteristics prepared from public data (see `data/README.md`). The first part, *Regional landscape clusters*, applies the inclusion criteria, groups 100 km equal-area hexagons into four landscape clusters, and tests differences in lake ice phenology among clusters with and without each lake's climate. The second part, *Local land cover within hexagons*, selects the hexagon width that best holds regional climate fixed (125 km), compares lakes within hexagons of that width, and tests night and day temperatures around developed lakes. The third part, *Random forests of ice-on and ice-off*, assesses how much land cover adds to predicting ice-on and ice-off. The last part generates the figures and tables for the manuscript and Appendix S1.
+
+Chunks marked `eval: false` are slow. Each saves its result in `data/model/`, and the chunk after it loads the saved result.
 
 ## Required Packages
 
@@ -15,1783 +20,1929 @@ The following packages are required for running the codes:
 ```{r}
 #| message: false
 #| warning: false
+# regional landscape clusters
+library(here)              # construct file paths relative to project root
+library(tidyverse)         # data manipulation and plotting (dplyr, ggplot2, tidyr, readr, lubridate)
+library(sf)                # simple features for spatial vector data (lakes, hexagons)
+library(future)            # parallel computation
+library(future.apply)      # parallel versions of lapply
+library(factoextra)        # elbow plot and PCA biplot
+library(rstatix)           # Kruskal-Wallis and Dunn tests
+library(zyp)               # robust trend estimation (Theil-Sen slopes)
+library(mgcv)              # models with a hexagon random effect and smooth terms
+library(fixest)            # within-hexagon (fixed effects) models
 
-# regional scale analysis packages
-library(here)         # construct file paths relative to project root
-library(tidyverse)    # data manipulation and plotting (dplyr, ggplot2, tidyr, etc.)
-library(sf)           # simple features for spatial vector data
-library(factoextra)   # visualization helpers for PCA/clustering
-library(ggspatial)    # spatial map annotations (scale bars, north arrows)
-library(RColorBrewer) # color palettes for maps and plots
-library(cluster)      # clustering algorithms and diagnostics
-library(rstatix)      # tidy statistical tests and helpers
-library(trend)        # trend tests (e.g., Mann–Kendall)
-library(zyp)          # robust trend estimation (Theil–Sen, trend slopes)
-library(patchwork)    # combine ggplots into complex layouts
-library(ggpubr)       # ggplot utilities for publication-ready plots
-library(ggradar)      # radar charts built on ggplot2
-library(ggrepel)      # non-overlapping text labels for ggplot2
+# local land cover within hexagons, and random forests
+library(ranger)            # fast random forest implementation
+library(blockCV)           # create spatial blocks for cross-validation
+library(mlr3)              # mlr3 ecosystem: tasks, learners, tuning
+library(mlr3learners)      # the ranger learner for mlr3
+library(mlr3tuning)        # grid search
+library(mlr3spatiotempcv)  # spatiotemporal resampling for mlr3
+library(DALEX)             # permutation importance and accumulated profiles
+library(pdp)               # partial dependence
+library(patchwork)         # combine ggplots into complex layouts
+# ggradar, ggrepel and maps are called with ::
 
-# Local scale modeling packages
-library(data.table)           # fast data frames and I/O for large tables
-library(blockCV)              # create spatial blocks for cross-validation
-library(doFuture)             # parallel backend for foreach/future
-library(mlr3verse)            # mlr3 ecosystem: tasks, learners, workflows
-library(mlr3spatiotempcv)     # spatiotemporal resampling for mlr3
-library(ranger)               # fast random forest implementation
-library(Metrics)              # common evaluation metrics (MAE, RMSE, SMAPE)
-library(pdp)                  # partial dependence / ICE plots
-library(ggbreak)              # axis breaks for ggplot2
-library(cowplot)              # arrange and align ggplots, themes
-library(ggspatial)            # (also used here) map annotations
-library(scales)               # scaling helpers for ggplot2 (labels, breaks)
-library(forcats)              # factor manipulation helpers (fct_* functions)
+# every chunk runs from the project root
+knitr::opts_knit$set(root.dir = here::here())
 ```
 
-# Regional Scale Analysis
+# Regional landscape clusters
 
-The following datasets and shapefiles are used for regional scale analysis:
+The regional analysis compares lakes across four landscape clusters of the 100 km equal-area hexagons (`data/hex_shp/`), which are built from 11 hexagon variables (`data/hex_stats.csv`, prepared from the land-cover and human-pressure datasets; see `data/README.md`). The results are reported in Appendix S1 (Sections S3–S5) and summarized in the Results (*Regional landscape clusters and climate effects*). Outputs are written to `output/regional/`.
+
+The following datasets and shapefiles are used for the regional analysis:
 
 ```{r}
 #| message: false
 #| warning: false
 
-# Set working directory to project root and load datasets
 setwd(here::here())
-# This shapefile has the 150 km wide hexagonal blocks covering the study area.
-hex_shapes <- read_sf("data/hex_shp/hex_150km.shp")
-# This dataset have all the land cover characteristics for each hexagonal blocks covering the study area.
-hex_stats <- read_csv("data/hex_stats.csv")
+sf_use_s2(FALSE)
+regional_dir <- "output/regional"
+dir.create(regional_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create("data/model", recursive = TRUE, showWarnings = FALSE)
+dir.create("output/figures", recursive = TRUE, showWarnings = FALSE)   # figures of the manuscript and Appendix S1
+dir.create("output/tables", recursive = TRUE, showWarnings = FALSE)    # tables of Appendix S1
+
+# settings
+study_years <- 1985:2024   # ice seasons, labeled by start year
+min_dates   <- 10          # dates needed per ice event within its period
+max_gap_pct <- 15          # % of seasons in the period allowed to lack a date
+
+# This shapefile has the 100 km equal-area hexagons of the study area.
+hex_shapes <- read_sf("data/hex_shp/hex_100km_equal_area.shp")
+# This dataset has the land cover and human pressure variables of each hexagon.
+hex_stats <- read_csv("data/hex_stats.csv", show_col_types = FALSE)
 # This dataset has the ice phenology data for all the lakes in the study area.
-ice_phenology_all <- read_csv("data/ice_phenology_all.csv")
+ice_phenology_all <- read_csv("data/ice_phenology_all.csv", show_col_types = FALSE, guess_max = 1e5)
+# This dataset has the location and characteristics of each lake.
+lakes_all <- read_csv("data/lakes.csv", show_col_types = FALSE, guess_max = 1e5)
+# This dataset has the CRU TS climate at each lake.
+climate <- read_csv("data/lake_climate_cru.csv", show_col_types = FALSE)
+# This dataset has the land cover within 1-300 km of each lake, by NLCD year.
+buffer_shares <- read_csv("data/lake_landcover_buffers.csv.gz", show_col_types = FALSE) %>%
+  transmute(lake_id, nlcd_year, buffer_km, Developed = 100 * n_dev / n_valid,
+            Forest = 100 * n_forest / n_valid, Planted_Cultivated = 100 * n_cult / n_valid)
+# land cover within 10 km of the shore
+landcover  <- buffer_shares %>% filter(buffer_km == 10) %>% select(-buffer_km)
+nlcd_years <- sort(unique(landcover$nlcd_year))
+
+# cluster names; color-blind-safe colors and one shape per cluster
+cluster_cols   <- c("1" = "#D55E00", "2" = "#E69F00", "3" = "#0072B2", "4" = "#009E73")
+cluster_names  <- c("1" = "Highly urbanized", "2" = "Urbanized", "3" = "Agricultural", "4" = "Forested")
+cluster_cols_n <- setNames(cluster_cols, cluster_names)
+cluster_shapes <- setNames(c(16, 17, 15, 18), cluster_names)
+
+# Theil-Sen slope, NA when there are fewer than min_n values
+slope_or_na <- function(x, y, min_n = 10) {
+  ok <- is.finite(x) & is.finite(y)
+  if (sum(ok) < min_n) return(NA_real_)
+  ice_value <- x[ok]
+  season <- y[ok]
+  unname(zyp.sen(ice_value ~ season)$coefficients[2])
+}
+# mean and 95% CI, as text
+mean_ci <- function(x) {
+  x <- x[is.finite(x)]
+  m <- mean(x)
+  h <- if (length(x) > 1) qt(0.975, length(x) - 1) * sd(x) / sqrt(length(x)) else NA
+  sprintf("%.2f (%.2f, %.2f)", m, m - h, m + h)
+}
+
 ```
 
-## Creating spatial clusters of hexagonal blocks.
+## Lake inclusion
 
-Determine the optimal number of clusters for the hexagonal blocks using the Elbow method (WSS):
+For each ice event (ice-on, ice-off), identify the longest run of seasons within 1985-2024 that has at least `min_dates` dates and at most `max_gap_pct`% of its seasons without a date. No values are imputed. A lake is included if both events have such a period and the lake has coordinates. Three CLIC ponds in Monroe County, NY, are set aside because none has a reliable LAGOS-US match: LAGOS-US maps Deep and Hundred Acre ponds as a single water body and does not include Devil's Bathtub, whose nearest polygon is that of the other two.
 
 ```{r}
 #| message: false
 #| warning: false
 
-# following variables will be used for clustering the hexagonal blocks.
-hex_stats <- hex_stats %>%
-  select(hex_id, Developed_mean,
-         Forest_mean, Planted_Cultivated_mean,
-         night_light_mean,  total_waste_discharged_m3_d,footprint_mean,influance_mean,
-         population_mean, nonrenewable_total_capacity_mw,road_density_mean,
-         renewable_total_capacity_mw
-  )
-# convert the hex_stats dataframe to a matrix for clustering
-hex_stats_mat <- hex_stats %>%
+# longest run of seasons that meets the date rule
+best_period <- function(y) {
+  y <- sort(unique(y))
+  n_y <- length(y)
+  best <- c(n = 0, from = NA, to = NA)
+  if (n_y < min_dates) return(best)
+  for (i in 1:(n_y - min_dates + 1)) for (j in (i + min_dates - 1):n_y) {
+    n <- j - i + 1
+    if (n > best[["n"]] && 100 * (1 - n / (y[j] - y[i] + 1)) <= max_gap_pct) best <- c(n = n, from = y[i], to = y[j])
+  }
+  best
+}
+periods <- ice_phenology_all %>%
+  filter(year %in% study_years) %>%
+  group_by(lake_id) %>%
+  summarise(p_on  = list(best_period(year[!is.na(ice_on_doy)])),
+            p_off = list(best_period(year[!is.na(ice_off_doy)])), .groups = "drop") %>%
+  transmute(lake_id,
+            n_on  = map_dbl(p_on, "n"),  on_first  = map_dbl(p_on, "from"),  on_last  = map_dbl(p_on, "to"),
+            n_off = map_dbl(p_off, "n"), off_first = map_dbl(p_off, "from"), off_last = map_dbl(p_off, "to"))
+set_aside_codes <- c("Deep #1 (Monroe, NY)", "Devil's Bathtub #1 (Monroe, NY)", "Hundred Acre #1 (Monroe, NY)")
+# recompute the inclusion columns
+lake_cols <- names(lakes_all)
+lakes <- lakes_all %>%
+  select(-c(n_on, on_first, on_last, n_off, off_first, off_last, inclusion, include, shared_polygon_flag)) %>%
+  left_join(periods, by = "lake_id") %>%
+  mutate(across(c(n_on, n_off), ~ coalesce(.x, 0)),
+         set_aside = map_lgl(str_split(source_codes, "; "), ~ any(.x %in% set_aside_codes)),
+         inclusion = case_when(is.na(lat)                           ~ "no coordinates",
+                               set_aside                            ~ "set aside: pond without a reliable LAGOS-US match",
+                               n_on < min_dates & n_off < min_dates ~ "no period meets the rule (both events)",
+                               n_on < min_dates                     ~ "no ice-on period meets the rule",
+                               n_off < min_dates                    ~ "no ice-off period meets the rule",
+                               TRUE                                 ~ "included")) %>%
+  select(-set_aside)
+```
+
+Some included lakes share a single LAGOS-US polygon: connected lakes with their own records that LAGOS-US maps as a single water body (for example, the east and west basins of Caroga Lake in Fulton County, NY). These are kept and flagged.
+
+```{r}
+#| message: false
+#| warning: false
+
+shared <- lakes %>%
+  filter(inclusion == "included", !is.na(lagoslakeid)) %>%
+  group_by(lagoslakeid) %>%
+  filter(n() > 1) %>%
+  mutate(partners = map_chr(lake_id, function(i) paste(setdiff(lake_id, i), collapse = "; "))) %>%
+  ungroup() %>%
+  select(lake_id, partners)
+lakes <- lakes %>%
+  left_join(shared, by = "lake_id") %>%
+  mutate(include = inclusion == "included",
+         shared_polygon_flag = if_else(include & !is.na(partners),
+                                       paste0("shares LAGOS lake ", lagoslakeid, " with ", partners), "none")) %>%
+  select(-partners) %>%
+  select(all_of(lake_cols))
+```
+
+The analysis file (`data/ice_phenology.csv`: included lakes, with each date kept only within its event's period) is written here, after the inclusion recomputed above is checked against the inclusion stored in the lake table.
+
+```{r}
+#| message: false
+#| warning: false
+
+# check the inclusion against the lake table
+stopifnot(identical(lakes$include, lakes_all$include))
+ice <- ice_phenology_all %>%
+  filter(year %in% study_years) %>%
+  inner_join(lakes %>% filter(include) %>% select(lake_id, on_first, on_last, off_first, off_last), by = "lake_id") %>%
+  mutate(ice_on_date  = if_else(between(year, on_first, on_last), ice_on_date, as.Date(NA)),
+         ice_on_doy   = if_else(between(year, on_first, on_last), ice_on_doy, NA_real_),
+         ice_off_date = if_else(between(year, off_first, off_last), ice_off_date, as.Date(NA)),
+         ice_off_doy  = if_else(between(year, off_first, off_last), ice_off_doy, NA_real_)) %>%
+  filter(!is.na(ice_on_doy) | !is.na(ice_off_doy)) %>%
+  select(lake_id:ice_off_doy, source, qc_flags)
+write_csv(ice, "data/ice_phenology.csv")
+```
+
+The regional analysis uses the included lakes:
+
+```{r}
+#| message: false
+#| warning: false
+
+lakes <- lakes %>% filter(include)
+```
+
+## Machine-learning datasets
+
+One dataset per ice event: the ice variable; CRU TS temperature, precipitation, and cloud cover during the event window; land cover within 10 km in the NLCD year of the season (all NLCD years are available, so this is the season's own year); shoreline development; shoreline length; and lake area.
+
+```{r}
+#| message: false
+#| warning: false
+# CRU TS variables of the random forests
+cru_vars <- c(tave = "tmp", precip = "pre", cloud = "cld")
+
+for (ev in c("ice_on", "ice_off")) {
+  met <- climate %>%
+    filter(window == paste0("ml_", ev)) %>%
+    select(lake_id, year, var, value) %>%
+    pivot_wider(names_from = var, values_from = value)
+  ml <- ice %>%
+    transmute(lake_id, year, value = if (ev == "ice_on") ice_on_doy else ice_off_doy) %>%
+    filter(is.finite(value)) %>%
+    inner_join(lakes %>% select(lake_id, lagoslakeid, lat, lon, shore_dev, shore_len_m, lake_area_km2), by = "lake_id") %>%
+    inner_join(met, by = c("lake_id", "year")) %>%
+    mutate(nlcd_year = nlcd_years[vapply(year, function(y) which.min(abs(nlcd_years - y)), 1L)]) %>%
+    left_join(landcover, by = c("lake_id", "nlcd_year")) %>%
+    transmute(lake_id, lagoslakeid, year, lat, lon, !!ev := value, !!!syms(intersect(names(cru_vars), names(met))),
+              Developed, Forest, Planted_Cultivated, lake_shorelinedevfactor = shore_dev,
+              shore_len = shore_len_m, lake_area_km2) %>%
+    arrange(lake_id, year)
+  write_csv(ml, file.path("data", paste0(ev, "_ml.csv")))
+}
+```
+
+## Creating spatial clusters of hexagonal blocks
+
+The clusters are built using k-means (k = 4) on the scaled hexagon variables, with fixed seeds, and are named by their profiles: the cluster with the highest mean % forest is forested; among the others, the one with the most planted-cultivated land is agricultural; and, of the last two, the more developed one is highly urbanized. The elbow plot (total within-cluster sum of squares) is shown in Appendix S1: Figure S2.
+
+```{r}
+#| message: false
+#| warning: false
+#| fig.width: 4
+#| fig.height: 4
+#| fig.align: "center"
+
+# variables used for clustering the hexagons
+hex_vars <- hex_stats %>%
+  select(hex_id, Developed_mean, Forest_mean, Planted_Cultivated_mean, night_light_mean,
+         total_waste_discharged_m3_d, footprint_mean, influance_mean, population_mean,
+         nonrenewable_total_capacity_mw, road_density_mean, renewable_total_capacity_mw)
+hex_stats_mat <- hex_vars %>%
   column_to_rownames("hex_id") %>%
   as.matrix() %>%
-  scale() %>% 
+  scale() %>%
   na.omit()
 
-# set seed for reproducibility of clustering results
+# number of clusters: elbow (Appendix S1: Figure S2)
 set.seed(34553)
+p_wss <- fviz_nbclust(hex_stats_mat, kmeans, method = "wss", nstart = 25) + labs(title = "Elbow (WSS)")
+p_wss
+ggsave("output/figures/Figure_S2_number_of_clusters.png", p_wss, width = 4, height = 4, dpi = 300)
 
-# Determine optimal number of clusters using the Elbow method (WSS) 
-fviz_nbclust(
-  hex_stats_mat,
-  kmeans,
-  method = "wss"
-) +
-  geom_vline(xintercept = 4, linetype = 2)+
-  labs(title = "Elbow method: WSS vs. number of clusters",
-       y = "Total within sum of square")
-```
-
-The optimal number of clusters is 4 based on the Elbow method. Now, we will perform K-means clustering with k=4 and visualize the clusters on a map.
-
-```{r}
-#| message: false
-#| warning: false
-
-# Set the number of clusters
-k <-4
-
-# set seed for reproducibility of clustering results
+# K-means clustering with k = 4
+k <- 4
 set.seed(3412)
-
-# Perform K-means clustering with k=4
-kmclust <- kmeans(hex_stats_mat , k, iter.max = 10, nstart = 25)
-
-# Extract cluster assignments for each hexagonal block
-cluster_assignments    <- kmclust$cluster
-
-# define colors for each cluster and murge cluster information with hexagonal block shapefile
-cluster_cols           <- c("#db3a34","#fee440","#bb9457","#44af69")
-names(cluster_cols)    <- as.character(1:k)
-hexs_clustered <- hex_stats %>%
-  mutate(cluster = factor(cluster_assignments[as.character(hex_id)]))
+kmclust <- kmeans(hex_stats_mat, k, iter.max = 10, nstart = 25)
+# renumber clusters by profile: 1 highly urbanized, 2 urbanized, 3 agricultural, 4 forested
+profile_k <- as_tibble(hex_stats_mat) %>%
+  mutate(k = kmclust$cluster) %>%
+  group_by(k) %>%
+  summarise(across(c(Forest_mean, Planted_Cultivated_mean, Developed_mean), mean), .groups = "drop")
+forest_k <- profile_k$k[which.max(profile_k$Forest_mean)]
+rest_k   <- profile_k %>% filter(k != forest_k)
+ag_k     <- rest_k$k[which.max(rest_k$Planted_Cultivated_mean)]
+rest_k   <- rest_k %>% filter(k != ag_k)
+urban_k  <- rest_k$k[which.max(rest_k$Developed_mean)]
+cluster_number <- setNames(1:4, c(urban_k, setdiff(rest_k$k, urban_k), ag_k, forest_k))
+hexs_clustered <- hex_vars %>%
+  mutate(cluster = factor(cluster_number[as.character(kmclust$cluster[as.character(hex_id)])], levels = as.character(1:k)))
 hex_shapes_clustered <- hex_shapes %>%
   left_join(hexs_clustered %>% select(hex_id, cluster), by = "hex_id")
+cluster_vars <- setdiff(names(hex_vars), "hex_id")
 ```
 
-Processing ice phenology data and combining the cluster information with the ice phenology data for each lake. This includes applying inclusion/exclusion criteria for ice phenology data and imputing missing values for lakes with sufficient data.
+## Lakes and clusters
+
+Each lake takes the cluster of the hexagon it lies in (the map is panel c of Figure 2, drawn in *Figures and tables*).
 
 ```{r}
 #| message: false
 #| warning: false
 
-# Ice phenology inclution exclusion criteria and imputation of missing values for lakes with at least 10 years of data and less than 15% missing values for ice on and ice off dates.
-
-ice_on_imputed <- ice_phenology_all %>% 
-  group_by(lake_id) %>% 
-  mutate(num_mesur_ice_on = sum(!is.na(year),na.rm = T)) %>% 
-  filter(num_mesur_ice_on>=10) %>% 
-  mutate(ice_on_year_range = 1+(max(year,na.rm = T) - 
-                                  min(year,na.rm = T))) %>%
-  mutate(per_missing = (1-(num_mesur_ice_on/ice_on_year_range))*100) %>% 
-  mutate(ice_on_doy_imputed = if_else(per_missing <= 15 & 
-                                        ice_on_date %in% NA & 
-                                        year <= max(year,na.rm = T) &
-                                        year >= min(year,na.rm = T),
-                                      round(mean(ice_on_doy, na.rm =T)),
-                                      ice_on_doy)) %>% 
-  dplyr::select(lake_id:year,ice_on_date,ice_on_doy_imputed)
-
-ice_off_imputed <- ice_phenology_all %>% 
-  group_by(lake_id) %>% 
-  mutate(num_mesur_ice_off = sum(!is.na(year),na.rm = T)) %>% 
-  filter(num_mesur_ice_off>=10) %>% 
-  mutate(ice_off_year_range = 1+(max(year,na.rm = T) - 
-                                   min(year,na.rm = T))) %>%
-  mutate(per_missing = (1-(num_mesur_ice_off/ice_off_year_range))*100) %>% 
-  mutate(ice_off_doy_imputed = if_else(per_missing <= 15 & 
-                                         ice_off_date %in% NA & 
-                                         year <= max(year,na.rm = T) &
-                                         year >= min(year,na.rm = T),
-                                       round(mean(ice_off_doy, na.rm =T)),
-                                       ice_off_doy)) %>% 
-  dplyr::select(lake_id:year,ice_off_date,ice_off_doy_imputed)
-
-ice_phenology_imputed <- ice_on_imputed %>% 
-  full_join(ice_off_imputed, by= c("lake_id","year","lat","lon")) %>% 
-  mutate(on_off_both = 
-           if_else(ice_on_doy_imputed %in% NA | ice_off_doy_imputed %in% NA,
-                   F,T)) %>% 
-  filter(year >= 1985 & year <= 2024) %>%
-  group_by(lake_id) %>% 
-  mutate(include = if_else(any(!on_off_both), FALSE, TRUE)
-  ) %>%
-  ungroup() %>% 
-  filter(include == T) %>% 
-  dplyr::select(-on_off_both,-include)
-
-# convert the imputed ice phenology data to a spatial dataframe and perform spatial intersection with the clustered hexagonal blocks to assign cluster labels to each lake based on its location.
-
-ice_sf <- ice_phenology_imputed %>%
-  drop_na(lat,lon) %>%
-  st_as_sf(coords = c("lon", "lat"), crs = 4326, remove = FALSE)
-
-hits <- st_intersects(hex_shapes_clustered, ice_sf)
-
-# Keep only hexagonal blocks that have at least one lake (i.e., at least one hit) and retain the cluster information for those blocks.
-hex_shapes_clustered_t <- hex_shapes_clustered[lengths(hits) > 0, c("hex_id","geometry","cluster")]
-
+ice_sf <- lakes %>%
+  st_as_sf(coords = c("lon", "lat"), crs = 4326, remove = FALSE) %>%
+  st_join(hex_shapes_clustered %>% select(hex_id, cluster) %>% st_transform(4326), join = st_within) %>%
+  mutate(cluster_name = factor(cluster_names[as.character(cluster)], levels = cluster_names))
+stopifnot(!anyNA(ice_sf$cluster))   # every lake lies in a clustered hexagon
+ice_sf_clustered <- ice_sf %>%
+  st_drop_geometry() %>%
+  filter(!is.na(cluster))
 ```
 
-Plotting the spatial distribution of the clusters and the ice phenology data for each lake:
+## Lake-level ice phenology metrics
+
+For each lake: the mean, standard deviation, and Theil-Sen slope (days per decade) of ice-on and ice-off over the seasons in its record.
+
+```{r}
+#| message: false
+#| warning: false
+regional_lake_year <- ice %>%
+  transmute(lake_id, year, on = ice_on_doy, off = ice_off_doy) %>%
+  inner_join(ice_sf_clustered %>% select(lake_id, hex_id, cluster, cluster_name), by = "lake_id")
+
+regional_ice_metrics <- regional_lake_year %>%
+  group_by(lake_id, hex_id, cluster, cluster_name) %>%
+  summarise(across(c(on, off),
+                   list(n = ~ sum(is.finite(.x)), mean = ~ mean(.x, na.rm = TRUE), sd = ~ sd(.x, na.rm = TRUE),
+                        slope = ~ slope_or_na(.x, year) * 10)),
+            first_year = min(year), last_year = max(year), rec_mid = (first_year + last_year) / 2 - 2000,
+            .groups = "drop")
+```
+
+## Background climate and land cover of each lake
+
+The background temperature of a lake is the CRU TS 0.5° cell it lies in, over the window that drives each event (Oct-Dec for ice-on, Feb-Apr for ice-off, and Dec-Feb for the winter temperature of the clusters): its 1991-2020 mean (baseline) and its Theil-Sen trend over the lake's seasons (warming rate, °C per decade). Land cover is the mean within 10 km of the shore over the lake's seasons.
+
+```{r}
+#| message: false
+#| warning: false
+
+regional_climate <- climate %>%
+  filter(var == "tave", window %in% c("fall", "spring", "djf")) %>%
+  inner_join(regional_ice_metrics %>% select(lake_id, first_year, last_year), by = "lake_id") %>%
+  group_by(lake_id, window) %>%
+  summarise(base  = mean(value[between(year, 1991, 2020)], na.rm = TRUE),
+            trend = slope_or_na(value[between(year, first(first_year), first(last_year))],
+                                year[between(year, first(first_year), first(last_year))]) * 10,
+            cell  = first(cell), .groups = "drop") %>%
+  pivot_wider(names_from = window, values_from = c(base, trend), names_glue = "t_{window}_{.value}")
+
+regional_land <- regional_lake_year %>%
+  distinct(lake_id, year) %>%
+  mutate(nlcd_year = nlcd_years[vapply(year, function(y) which.min(abs(nlcd_years - y)), 1L)]) %>%
+  inner_join(landcover, by = c("lake_id", "nlcd_year")) %>%
+  group_by(lake_id) %>%
+  summarise(across(c(Developed, Forest, Planted_Cultivated), mean), .groups = "drop")
+
+ice_sf_sd <- regional_ice_metrics %>%
+  left_join(ice_sf_clustered %>% select(lake_id, lat, lon, source, lake_area_km2, max_depth_m), by = "lake_id") %>%
+  left_join(regional_climate, by = "lake_id") %>%
+  left_join(regional_land, by = "lake_id") %>%
+  mutate(log_area = log(lake_area_km2), dev10 = Developed / 10, ag10 = Planted_Cultivated / 10,
+         hex_f = factor(hex_id), cluster_name = relevel(droplevels(cluster_name), ref = "Forested"))
+write_csv(ice_sf_sd, file.path(regional_dir, "lake_metrics.csv"))
+```
+
+## Descriptive statistics by cluster
+
+The number of hexagons, lakes, lake-years, and years in each cluster; the mean and 95% CI across lakes for latitude, winter temperature, and land cover (Appendix S1: Table S4); and the description of each cluster with its 11 hexagon variables (Appendix S1: Table S5). The hexagon variables are summarized for hexagons with lakes as the mean and 95% CI, or as the mean and range for the two hexagons in the highly urbanized cluster. The human modification index is shown on its 0-1 scale (the source rasters store it as 0-65,535), and wastewater discharge is shown in thousand m³ per day.
+
+```{r}
+#| message: false
+#| warning: false
+
+cluster_table <- ice_sf_sd %>%
+  group_by(cluster, cluster_name) %>%
+  summarise(hexagons = n_distinct(hex_id),
+            lakes = n(),
+            lake_years = sum(regional_lake_year$cluster == first(cluster)),
+            years = paste(min(first_year), max(last_year), sep = "-"),
+            latitude = mean_ci(lat),
+            winter_temp_C = mean_ci(t_djf_base),
+            lake_area_km2_median = round(median(lake_area_km2, na.rm = TRUE), 2),
+            developed_10km_pct = mean_ci(Developed),
+            forest_10km_pct = mean_ci(Forest),
+            cultivated_10km_pct = mean_ci(Planted_Cultivated),
+            .groups = "drop")
+
+# Appendix S1, Table S4: the four landscape clusters
+table_s4 <- cluster_table %>%
+  transmute(Cluster = cluster_name, Hexagons = hexagons, Lakes = lakes, `Lake-seasons` = lake_years, Seasons = years,
+            `Latitude (°N)` = latitude, `Winter temperature (°C)` = winter_temp_C, `Developed within 10 km (%)` = developed_10km_pct)
+write_csv(table_s4, "output/tables/Table_S4_clusters.csv")
+
+# Appendix S1, Table S5: hexagon variables of each cluster
+mean_ci_or_range <- function(x, k = 1, suffix = "") {
+  x <- x[is.finite(x)] / k
+  f <- function(v) paste0(sprintf("%.2f", v), suffix)
+  if (length(x) <= 2) return(sprintf("%s (%s–%s)", f(mean(x)), f(min(x)), f(max(x))))
+  h <- qt(0.975, length(x) - 1) * sd(x) / sqrt(length(x))
+  sprintf("%s (%s, %s)", f(mean(x)), f(mean(x) - h), f(mean(x) + h))
+}
+hex_rows <- tribble(
+  ~variable,                      ~label,                                             ~k,    ~suffix,
+  "Developed_mean",               "Hexagon developed land (%)",                       1,     "",
+  "Forest_mean",                  "Hexagon forest (%)",                               1,     "",
+  "Planted_Cultivated_mean",      "Hexagon planted/cultivated (%)",                   1,     "",
+  "population_mean",              "Hexagon population (count)",                       1e6,   "M",
+  "night_light_mean",             "Hexagon night light",                              1,     "",
+  "footprint_mean",               "Hexagon human footprint",                          1,     "",
+  "influance_mean",               "Hexagon human modification (index, 0–1)",          65535, "",
+  "road_density_mean",            "Hexagon road density (m/km²)",                     1,     "",
+  "total_waste_discharged_m3_d",  "Hexagon wastewater discharge (thousand m³/day)",   1000,  "",
+  "renewable_total_capacity_mw",  "Hexagon renewable power capacity (MW)",            1,     "",
+  "nonrenewable_total_capacity_mw", "Hexagon non-renewable power capacity (MW)",      1,     "")
+hex_with_lakes <- hexs_clustered %>%
+  filter(hex_id %in% ice_sf_sd$hex_id) %>%
+  mutate(cluster_name = factor(cluster_names[as.character(cluster)], cluster_names))
+table_s5 <- bind_rows(
+  cluster_table %>%
+    transmute(cluster_name = as.character(cluster_name),
+              `Hexagons with lakes` = as.character(hexagons), Lakes = as.character(lakes),
+              `Lake-years` = as.character(lake_years), Seasons = years,
+              `Median lake area (km²)` = sprintf("%.2f", lake_area_km2_median),
+              `Forest within 10 km (%)` = forest_10km_pct, `Cultivated within 10 km (%)` = cultivated_10km_pct) %>%
+    pivot_longer(-cluster_name, names_to = "Variable"),
+  pmap_dfr(hex_rows, function(variable, label, k, suffix) {
+    hex_with_lakes %>%
+      group_by(cluster_name) %>%
+      summarise(value = mean_ci_or_range(.data[[variable]], k, suffix), .groups = "drop") %>%
+      transmute(cluster_name = as.character(cluster_name), Variable = label, value)
+  })) %>%
+  pivot_wider(names_from = cluster_name, values_from = value) %>%
+  select(Variable, all_of(unname(cluster_names)))
+write_csv(table_s5, "output/tables/Table_S5_cluster_description.csv")
+
+ice_table <- ice_sf_sd %>%
+  select(cluster_name, matches("^(on|off)_(mean|sd|slope)$")) %>%
+  pivot_longer(-cluster_name, names_to = c("metric", "stat"), names_sep = "_") %>%
+  group_by(cluster_name, metric = factor(metric, c("on", "off"), c("Ice-on", "Ice-off")), stat) %>%
+  summarise(value = mean_ci(value), .groups = "drop") %>%
+  pivot_wider(names_from = stat, values_from = value) %>%
+  arrange(metric, factor(as.character(cluster_name), cluster_names)) %>%
+  transmute(Metric = metric, Cluster = cluster_name, `Lake mean (days)` = mean, `SD (days)` = sd,
+            `Theil–Sen slope (days/decade)` = slope)
+# Appendix S1, Table S6: ice-on and ice-off of the clusters
+write_csv(ice_table, "output/tables/Table_S6_ice_metrics_by_cluster.csv")
+```
+
+## Years used from each dataset
+
+The years available and used from each dataset (Appendix S1: Table S1).
+
+```{r}
+#| message: false
+#| warning: false
+
+years_used <- tribble(
+  ~Dataset,                                   ~`Years available`, ~`Years used`,      ~`Used in`,
+  "Lake ice phenology (CLIC, Minnesota DNR)", paste(range(ice_phenology_all$year), collapse = "–"), paste(range(ice$year), collapse = "–"), "ice metrics (seasons labeled by their start year)",
+  "Annual NLCD land cover (30 m)",            "1985–2024",      "1985–2024",      "landscape clusters (Sections S3–S5); land cover within 1–300 km of each lake (nearest NLCD year to each season)",
+  "Human Footprint",                          "2000–2022",      "2000–2022",      "landscape clusters (Sections S3–S5)",
+  "Human modification index",                 "1990, 2000, 2010, 2015, 2017", "same", "landscape clusters (Sections S3–S5)",
+  "Night light (harmonized DMSP-VIIRS)",      "1992–2022",      "1992–2022",      "landscape clusters (Sections S3–S5)",
+  "Population (GlobPOP v1.0, 30 arc-second)", "1990–2020",      "1990–2020",      "landscape clusters, Sections S3–S5 (Count files)",
+  "Road density (GRIP)",                      "2018",           "2018",           "landscape clusters, Sections S3–S5 (single year)",
+  "Power plants (WRI), wastewater plants (HydroWASTE)", "snapshot", "snapshot",  "landscape clusters (Sections S3–S5)",
+  "CRU TS 4.10 temperature (0.5°, monthly)",  "1901–2025",      "1991–2020 (baseline); each lake's seasons (trend)", "background climate",
+  "ERA5-Land temperature (0.1°, monthly)",    "1950–present",   "1991–2020 (mean); each lake's seasons (trend)", "finer climate (hexagon width and buffer)",
+  "Daymet V4 temperature (1 km, daily)",      "1980–present",   "1991–2019 seasons (October 1991 to April 2020)", "night and day temperature around lakes"
+)
+write_csv(years_used, "output/tables/Table_S1_years_used.csv")
+```
+
+## Clusters and climate
+
+How much of the variation in latitude, winter temperature, and winter warming across lakes is explained by the clusters (eta-squared), and how the urban gradient of the hexagons (PC1 of the clustering variables) follows winter temperature. Latitude and winter temperature by cluster are shown in panel d of Figure 2.
+
+```{r}
+#| message: false
+#| warning: false
+
+clim_long <- ice_sf_sd %>%
+  select(cluster_name, Latitude = lat, `Winter (Dec-Feb) temperature, °C` = t_djf_base,
+         `Winter warming, °C per decade` = t_djf_trend) %>%
+  pivot_longer(-cluster_name)
+clim_tests <- clim_long %>%
+  group_by(name) %>%
+  summarise(kw_p = kruskal.test(value ~ cluster_name)$p.value,
+            eta2 = summary(lm(value ~ cluster_name))$r.squared, .groups = "drop")
+write_csv(clim_tests, file.path(regional_dir, "clusters_and_climate_tests.csv"))
+
+# urban gradient (PC1) vs. winter temperature
+pc1 <- prcomp(hex_stats_mat)$x[, 1]
+pc1 <- if (cor(pc1, hex_stats_mat[, "Developed_mean"]) < 0) -pc1 else pc1
+hex_temp <- ice_sf_sd %>%
+  group_by(hex_id) %>%
+  summarise(t_djf = mean(t_djf_base), .groups = "drop") %>%
+  mutate(pc1 = pc1[as.character(hex_id)])
+write_csv(tibble(r = cor(hex_temp$pc1, hex_temp$t_djf, use = "complete.obs")),
+          file.path(regional_dir, "urban_gradient_vs_winter_temperature.csv"))
+```
+
+## Variability and trends by cluster, with and without background climate
+
+Cluster differences in lake values are tested using Kruskal-Wallis and Dunn tests for the SDs and trends of ice-on and ice-off. The same cluster differences are then estimated with a model that includes each lake's baseline temperature (smooth), warming rate, mid-year of record (smooth), and a hexagon random effect. If the clusters represent only climate, their differences shrink toward zero once climate is included in the model (Appendix S1: Figure S3, drawn in *Figures and tables*).
+
+```{r}
+#| message: false
+#| warning: false
+
+regional_metrics <- tribble(
+  ~y,          ~label,                        ~window,
+  "on_sd",     "Ice-on SD (days)",            "fall",
+  "off_sd",    "Ice-off SD (days)",           "spring",
+  "on_slope",  "Ice-on trend (d/decade)",     "fall",
+  "off_slope", "Ice-off trend (d/decade)",    "spring"
+)
+
+# Kruskal-Wallis and Dunn tests
+kw <- map_dfr(seq_len(nrow(regional_metrics)), function(i) {
+  d <- ice_sf_sd %>%
+    transmute(cluster_name, value = .data[[regional_metrics$y[i]]]) %>%
+    filter(is.finite(value))
+  tibble(label = regional_metrics$label[i], n = nrow(d), kw_p = kruskal.test(value ~ cluster_name, d)$p.value,
+         epsilon2 = kruskal_effsize(d, value ~ cluster_name)$effsize)
+})
+dunn <- map_dfr(seq_len(nrow(regional_metrics)), function(i) {
+  d <- ice_sf_sd %>%
+    transmute(cluster_name, value = .data[[regional_metrics$y[i]]]) %>%
+    filter(is.finite(value))
+  dunn_test(d, value ~ cluster_name, p.adjust.method = "BH") %>% mutate(label = regional_metrics$label[i], .before = 1)
+})
+write_csv(kw, file.path(regional_dir, "kruskal_wallis.csv"))
+write_csv(dunn, file.path(regional_dir, "dunn_tests.csv"))
+
+# cluster differences from Forested, without (m0) and with (m1) background climate
+fit_contrasts <- function(y, window) {
+  d <- ice_sf_sd %>%
+    mutate(value = .data[[y]], bg = .data[[paste0("t_", window, "_base")]], warm = .data[[paste0("t_", window, "_trend")]]) %>%
+    filter(is.finite(value), is.finite(bg), is.finite(warm))
+  m0 <- gam(value ~ cluster_name + s(hex_f, bs = "re"), data = d, method = "REML")
+  m1 <- gam(value ~ cluster_name + s(bg, k = 4) + warm + s(rec_mid, k = 4) + s(hex_f, bs = "re"), data = d, method = "REML")
+  map_dfr(list(`cluster only` = m0, `with background climate` = m1), function(m) {
+    s <- summary(m)$p.table
+    s <- s[grepl("^cluster_name", rownames(s)), , drop = FALSE]
+    tibble(contrast = sub("cluster_name", "", rownames(s)), estimate = s[, 1], se = s[, 2], p = s[, 4])
+  }, .id = "model") %>%
+    mutate(n = nrow(d))
+}
+cluster_contrasts <- regional_metrics %>%
+  mutate(fit = map2(y, window, fit_contrasts)) %>%
+  unnest(fit) %>%
+  mutate(lo = estimate - 1.96 * se, hi = estimate + 1.96 * se,
+         contrast = factor(contrast, cluster_names[1:3]), label = factor(label, regional_metrics$label))
+write_csv(cluster_contrasts, file.path(regional_dir, "cluster_contrasts.csv"))
+```
+
+## Unequal cluster sizes
+
+The highly urbanized cluster has far fewer lakes than the others. Its lakes are compared, 1,000 times, with equal-sized random samples from the other clusters (with as many lakes per cluster as it has). The share of draws in which the Kruskal-Wallis test is significant indicates how much the result depends on the large clusters.
+
+```{r}
+#| message: false
+#| warning: false
+
+set.seed(2026)
+n_small <- min(table(ice_sf_sd$cluster_name))
+equal_n <- map_dfr(seq_len(nrow(regional_metrics)), function(i) {
+  d <- ice_sf_sd %>%
+    transmute(cluster_name, value = .data[[regional_metrics$y[i]]]) %>%
+    filter(is.finite(value))
+  n_draw <- min(n_small, min(table(d$cluster_name)))
+  p <- replicate(1000, {
+    s <- d %>% group_by(cluster_name) %>% slice_sample(n = n_draw) %>% ungroup()
+    kruskal.test(value ~ cluster_name, s)$p.value
+  })
+  tibble(label = regional_metrics$label[i], lakes_per_cluster = n_draw, share_p_below_005 = mean(p < 0.05), median_p = median(p))
+})
+write_csv(equal_n, file.path(regional_dir, "equal_size_resampling.csv"))
+```
+
+## The highly urbanized cluster: later ice-off
+
+The ice-off of the highly urbanized cluster occurs later than that of the other clusters (Appendix S1: Section S5). Its mean ice-off trend is compared with the spring temperature trend of the same CRU cells, with each lake left out in turn and over the seasons shared by most of its lakes.
 
 ```{r}
 #| message: false
 #| warning: false
 #| fig.width: 10
-#| fig.height: 8
+#| fig.height: 4
 #| fig.align: "center"
-ggplot() +
-  annotation_map_tile(type = "osm", zoomin = 0) +
-  
-  # lake locations (blue points, with legend)
-  geom_sf(
-    data  = ice_sf,
-    aes(colour = "Lakes"),
-    size = 0.7
-  )+
-  # hex clusters (below)
-  geom_sf(
-    data   = hex_shapes_clustered_t,
-    aes(fill = cluster),
-    colour = "darkgrey",
-    alpha  = 0.5
-  )  +
-  
-  scale_fill_manual(
-    values   = cluster_cols,
-    na.value = "grey80",
-    name     = "Cluster"
-  ) +
-  scale_color_manual(
-    values = c("Lakes" = "blue"),
-    name   = ""
-  ) +
-  guides(
-    fill   = guide_legend(order = 1),
-    colour = guide_legend(order = 2)
-  ) +
-  theme(
-    axis.text      = element_text(size = rel(1.5)),
-    axis.title.y   = element_text(size = rel(2)),
-    axis.title.x   = element_text(size = rel(2)),
-    legend.title   = element_text(size = 17, vjust = .5),
-    legend.text    = element_text(size = 14),
-    plot.title     = element_text(size = 22)
-  ) +
-  labs(
-    title = "Four spatial clusters and lake locations"
-  )
+urban <- ice_sf_sd %>% filter(cluster == "1")
+# leave-one-out ice-off trend, and the trend over shared seasons
+loo <- map_dbl(seq_len(nrow(urban)), function(i) mean(urban$off_slope[-i], na.rm = TRUE))
+shared_years <- regional_lake_year %>%
+  filter(cluster == "1") %>%
+  count(year) %>%
+  filter(n >= 0.8 * nrow(urban)) %>%
+  pull(year)
+common <- regional_lake_year %>%
+  filter(cluster == "1", year %in% shared_years) %>%
+  group_by(lake_id) %>%
+  summarise(off_slope_common = slope_or_na(off, year) * 10, .groups = "drop")
+urban_summary <- tibble(ice_off_trend = mean(urban$off_slope, na.rm = TRUE), loo_lowest = min(loo), loo_highest = max(loo),
+                        shared_from = min(shared_years), shared_to = max(shared_years),
+                        ice_off_trend_shared = mean(common$off_slope_common, na.rm = TRUE),
+                        spring_warming = mean(urban$t_spring_trend, na.rm = TRUE))
+write_csv(urban_summary, file.path(regional_dir, "highly_urbanized_ice_off.csv"))
 ```
 
-PCA for vusualization of the clusters in the feature space:
+## Scale of each variable in the comparison of landscape clusters
+
+The spatial unit and temporal resolution of each variable in the comparison of landscape clusters (Appendix S1: Table S3).
 
 ```{r}
 #| message: false
 #| warning: false
-#| fig.width: 10
-#| fig.height: 8
-#| fig.align: "center"
 
-# Scale and perform PCA on the hex_stats data (excluding hex_id and cluster columns) to visualize the clusters in the feature space.
-pca5 <- prcomp(
-  hexs_clustered %>% select(-hex_id, -cluster),
-  scale. = TRUE
+variable_scales_regional <- tribble(
+  ~Variable,                                    ~`Spatial unit`,                 ~Time,                                    ~Source,
+  "Cluster",                                    "100 km equal-area hexagon",     "time-invariant (from multi-year means)", "k-means of hexagon variables",
+  "Hexagon land cover, human pressure",         "100 km equal-area hexagon",     "mean over the years of each dataset",    "NLCD, HFP, human modification, night light, population, roads, power plants, wastewater",
+  "Ice-on, ice-off",                            "lake",                          "season (start year)",                    "CLIC, Minnesota DNR",
+  "Mean, SD, Theil-Sen slope of ice metrics",   "lake",                          "over the lake's seasons",                "derived",
+  "Background temperature (baseline)",          "0.5° CRU cell of the lake",     "1991-2020 mean of the event's window",   "CRU TS 4.10",
+  "Warming rate",                               "0.5° CRU cell of the lake",     "Theil-Sen trend over the lake's seasons", "CRU TS 4.10",
+  "Land cover within 10 km of the shore",       "lake",                          "per NLCD year; lake mean over its seasons", "Annual NLCD",
+  "Lake area",                                  "lake",                          "time-invariant",                         "LAGOS-US LOCUS"
 )
-
-bp_tmp <- fviz_pca_biplot(
-  pca5,
-  geom.ind = "point",
-  pointsize = 2,
-  habillage = hexs_clustered$cluster,
-  palette = cluster_cols,
-  addEllipses = TRUE,
-  ellipse.level = 0.75,
-  label = "var", # <-- show var labels
-  col.var = "grey40",
-  repel = FALSE
-)
-
-# Extract the variable-label layer positions actually used in plot
-gb <- ggplot_build(bp_tmp)
-lab_idx <- which(vapply(
-  gb$data,
-  function(d) "label" %in% names(d),
-  logical(1)
-))[1]
-var_pos <- gb$data[[lab_idx]] %>%
-  transmute(orig = as.character(label), Axis.1 = x, Axis.2 = y)
-
-nice_map <- c(
-  Forest_mean = "Forest",
-  Planted_Cultivated_mean = "Planted-cultivated",
-  influance_mean = "Human influence",
-  footprint_mean = "Human footprint",
-  night_light_mean = "Night-light",
-  Developed_mean = "Developed land",
-  nonrenewable_total_capacity_mw = "Non-renewable capacity",
-  renewable_total_capacity_mw = "Renewable capacity",
-  population_mean = "Population count",
-  road_density_mean = "Road density",
-  total_waste_discharged_m3_d = "Waste discharged"
-)
-
-var_pos <- var_pos %>%
-  mutate(
-    label = ifelse(orig %in% names(nice_map), nice_map[orig], prettify(orig))
-  )
-
-
-# Rebuild the biplot without var labels, then add our own at the extracted coords
-fviz_pca_biplot(
-  pca5,
-  geom.ind = "point",
-  pointsize = 2,
-  habillage = hexs_clustered$cluster,
-  palette = cluster_cols,
-  addEllipses = TRUE,
-  ellipse.level = 0.75,
-  label = "ind", # <-- hide default var labels
-  col.var = "grey40",
-  repel = FALSE
-) +
-  ggtitle("PCA biplot (k = 4)") +
-  theme(
-    axis.text.x = element_text(size = rel(1.5)),
-    axis.text.y = element_text(size = rel(1.5)),
-    axis.title.y = element_text(size = rel(2)),
-    axis.title.x = element_text(size = rel(2)),
-    legend.title = element_text(size = 17, vjust = .5),
-    legend.text = element_text(size = 14),
-    plot.title = element_text(size = 22, face = "bold", hjust = 0.005),
-    plot.subtitle = element_text(size = 18, hjust = 0.005),
-    panel.background = element_rect(fill = "white", color = "black"),
-    legend.position = "bottom"
-  ) +
-  geom_text_repel(
-    data = var_pos,
-    aes(x = Axis.1, y = Axis.2, label = label),
-    color = "#1f78b4", # highlight color for variable names
-    fontface = "bold",
-    size = 3.6,
-    seed = 42,
-    max.overlaps = Inf,
-    box.padding = 0.25,
-    point.padding = 0.1
-  ) +
-  labs(x = "Axis 1 (55.1%)", y = "Axis 2 (21.5%)")
-
+write_csv(variable_scales_regional, "output/tables/Table_S3_variable_scales_clusters.csv")
 ```
 
-Create a radar chart to visualize the mean values of the original features for each cluster:
+# Local land cover within hexagons
+
+The local part covers the lake and its surroundings: the land cover around the lake, the lake's climate, and its shape. The ice metrics come from the regional analysis. This part answers:
+
+- Which hexagon width best fixes the regional climate: the climate bias of the development effect at 61 widths, for the SDs and trends of ice-on and ice-off (one width for all four, 125 km; Methods and Results, *Selection of spatial scale to assess land cover influence while accounting for climate and geographic location*; Appendix S1: Section S6).
+- How developed land within 10 km of the shore relates to the SDs and trends of ice-on and ice-off among lakes in the same 125 km hexagon, with and without the finer ERA5-Land 0.1° climate, and with land cover from 1-30 km of the shore (Results, *Associations between land development and ice phenology within hexagons*).
+- Whether developed land warms the surroundings of lakes at night but not by day (Daymet 1 km; Results, *Associations between land development and ice phenology within hexagons*; Appendix S1: Section S7).
+
+Outputs of this part and of the random forests are written to `output/local/`; the slow steps are saved in `data/model/`.
+
+The ice records (`ice`), the lakes (`lakes`), the CRU TS climate (`climate`) and the land cover (`buffer_shares`) are those of the regional part. The following datasets are added for this part and for the random forests:
 
 ```{r}
 #| message: false
 #| warning: false
-#| fig.width: 10
-#| fig.height: 8
-#| fig.align: "center"
+setwd(here::here())
+local_dir <- "output/local"
+model_dir <- "data/model"
+dir.create(local_dir, recursive = TRUE, showWarnings = FALSE)
+n_workers <- max(1, parallel::detectCores() - 2)
+lgr::get_logger("mlr3")$set_threshold("warn")
+lgr::get_logger("bbotk")$set_threshold("warn")
 
-# Variables to plot on the radar chart (same as used for clustering)
-var_cols <- c(
-  "Developed_mean",
-  "Forest_mean",
-  "Planted_Cultivated_mean",
-  "night_light_mean",
-  "total_waste_discharged_m3_d",
-  "footprint_mean",
-  "influance_mean",
-  "population_mean",
-  "nonrenewable_total_capacity_mw",
-  "road_density_mean",
-  "renewable_total_capacity_mw"
-)
+# ERA5-Land and Daymet climate, and elevation, at each lake
+era5land  <- read_csv("data/lake_climate_era5land.csv", show_col_types = FALSE)
+daymet    <- read_csv("data/lake_climate_daymet.csv", show_col_types = FALSE)
+elevation <- read_csv("data/lake_elevation_daymet.csv", show_col_types = FALSE)
+# machine-learning datasets (written above)
+events <- tibble(event  = c("on", "off"),
+                 target = c("ice_on", "ice_off"),
+                 label  = c("Ice-on", "Ice-off"),
+                 window = c("fall", "spring"))
+ml_data <- map(set_names(events$target), ~ read_csv(sprintf("data/%s_ml.csv", .x), show_col_types = FALSE) %>%
+                 rename(Shore_dev = lake_shorelinedevfactor, lake_area = lake_area_km2))
 
-# Keep only rows that actually received a cluster (NA can happen due to NA rows removed by scale()/na.omit())
-hex_for_radar <- hexs_clustered %>%
-  filter(!is.na(cluster)) %>%
-  select(cluster, all_of(var_cols)) %>%
-  mutate(cluster = factor(cluster, levels = names(cluster_cols))) # align legend/order with your colors
+# the NLCD year nearest to each season
+nearest_year <- function(y, years) years[vapply(y, function(v) which.min(abs(years - v)), 1L)]
+window_labels <- c(fall = "Oct-Dec", djf = "Dec-Feb", spring = "Feb-Apr", nm = "Nov-Mar")
+```
 
-# Min–max scaling across all hexes
-safe_minmax <- function(x) {
-  if (all(is.na(x))) {
-    return(x)
+## Lake-level data
+
+The ice metrics are the mean, SD, and Theil-Sen slope (days per decade) of ice-on and ice-off over each lake's seasons. The background climate is the CRU TS 0.5° cell of the lake within the window that drives each event: its 1991-2020 mean and its Theil-Sen trend over the lake's seasons. The same is computed from ERA5-Land on its native 0.1° grid (about 9 km), used as the finer climate. Land cover within *b* km of the shore is the share of each class within *b* km, for the NLCD year of each season, averaged over the lake's seasons; the 10 km values are those of the regional analysis.
+
+```{r}
+#| message: false
+#| warning: false
+ice_lake_year <- ice %>%
+  transmute(lake_id, year, on = ice_on_doy, off = ice_off_doy)
+lake_metrics <- ice_lake_year %>%
+  group_by(lake_id) %>%
+  summarise(across(c(on, off), list(n = ~ sum(is.finite(.x)), mean = ~ mean(.x, na.rm = TRUE), sd = ~ sd(.x, na.rm = TRUE),
+                                    slope = ~ slope_or_na(.x, year) * 10)),
+            first_year = min(year), last_year = max(year), rec_mid = (first_year + last_year) / 2 - 2000,
+            .groups = "drop")
+
+# baseline (1991-2020 mean) and trend, per window
+climate_at_lake <- function(clim, v, suffix = "") {
+  clim %>%
+    filter(var == v, window %in% names(window_labels)) %>%
+    inner_join(lake_metrics %>% select(lake_id, first_year, last_year), by = "lake_id") %>%
+    group_by(lake_id, window) %>%
+    summarise(base  = mean(value[between(year, 1991, 2020)], na.rm = TRUE),
+              trend = slope_or_na(value[between(year, first(first_year), first(last_year))],
+                                  year[between(year, first(first_year), first(last_year))]) * 10,
+              .groups = "drop") %>%
+    pivot_wider(names_from = window, values_from = c(base, trend), names_glue = paste0("t_{window}_{.value}", suffix))
+}
+cru_lake  <- climate_at_lake(climate, "tave")
+era5_lake <- climate_at_lake(era5land, "t2m", "_01")
+
+# lake mean land cover within b km
+lake_seasons <- ice_lake_year %>%
+  distinct(lake_id, year) %>%
+  mutate(nlcd_year = nearest_year(year, nlcd_years))
+lake_buffer <- lake_seasons %>%
+  inner_join(buffer_shares %>% filter(buffer_km <= 30), by = c("lake_id", "nlcd_year"), relationship = "many-to-many") %>%
+  group_by(lake_id, buffer_km) %>%
+  summarise(across(c(Developed, Forest, Planted_Cultivated), mean), .groups = "drop")
+
+local_lakes <- lake_metrics %>%
+  inner_join(lakes %>% select(lake_id, lat, lon, source, lake_area_km2, max_depth_m), by = "lake_id") %>%
+  left_join(cru_lake, by = "lake_id") %>%
+  left_join(era5_lake, by = "lake_id") %>%
+  left_join(elevation, by = "lake_id") %>%
+  left_join(lake_buffer %>% filter(buffer_km == 10) %>% transmute(lake_id, Developed, Forest, Planted_Cultivated), by = "lake_id") %>%
+  mutate(log_area = log(lake_area_km2), log_depth = log(max_depth_m),
+         elev = elevation_m / 100, dev10 = Developed / 10, ag10 = Planted_Cultivated / 10)
+write_csv(local_lakes, file.path(local_dir, "lake_local_data.csv"))
+```
+
+## Land cover at neighboring distances from the shore
+
+Land cover is measured at buffers of 1-30 km from the shore. If neighboring buffers carry nearly the same land cover, the data cannot single out one buffer, so the results are tested across buffers (Methods, *Local land cover and climate covariates*). The correlation across lakes of % developed between buffers of *k* and *k*+1 km is written to `output/local/adjacent_distance_correlation.csv`.
+
+```{r}
+#| message: false
+#| warning: false
+buffer_wide <- lake_buffer %>%
+  select(lake_id, buffer_km, Developed) %>%
+  pivot_wider(names_from = buffer_km, values_from = Developed)
+adjacent_cor <- map_dfr(1:29, function(k) tibble(
+  distance_km = k,
+  r = cor(buffer_wide[[as.character(k)]], buffer_wide[[as.character(k + 1)]], use = "complete.obs")))
+write_csv(adjacent_cor, file.path(local_dir, "adjacent_distance_correlation.csv"))
+
+# lakes with every covariate and land cover in every buffer
+model_lakes <- local_lakes %>%
+  filter(if_all(c(ag10, elev, log_area, log_depth, rec_mid), is.finite), lake_id %in% buffer_wide$lake_id)
+```
+
+## The climate bias of the within-hexagon comparison
+
+Within-hexagon comparisons hold a hexagon's climate fixed, but each hexagon still spans a range of climate. We measure the remaining climate bias of the development effect: the change in the effect when ERA5-Land 0.1° temperature, latitude, and longitude are added to the model, expressed as a share of a reference effect (the median effect over widths of 30-190 km). We compute this across 61 hexagon widths (10-315 km, in steps of about ×1.06), each with 500 random placements of an equal-area hexagon grid (EPSG:5070), with land cover within 1-30 km of the shore (Appendix S1: Section S6).
+
+Two searches use these grids. The first, in this section, is for the random forests: it selects a buffer and a hexagon width for the mean ice-off and the ice-on trend, each optimized given the other, to keep climate bias low and maximize fit. These are the "own buffers" in Appendix S1: Figures S7 and S8 (6 km for ice-on and 4 km for ice-off). The second, in the next section, is for the SDs and trends of ice-on and ice-off and determines the single hexagon width used in the main analyses (125 km).
+
+In the first search, buffers are searched in increasing order, and the search stops once five consecutive buffers have no width at which every effect's bias is at or below 20%. The mean biases are smoothed over width and buffer (fitted curves, a GAM tensor smooth of log bias). Each buffer's best width is the lowest point of its curve. The buffer is chosen by fit, the share of the within-hexagon variation in ice left after the other terms that developed land explains (partial R²): the chosen buffer and width are each best given the other.
+
+The within-hexagon model includes the covariates in the Methods (cultivated land within 10 km, elevation, lake area and maximum depth, background temperature, the mid-year of the record, and, for trends, the warming rate). For speed, each fit subtracts the hexagon means and then uses least squares, which yields the exact `feols` coefficient (checked once below).
+
+```{r}
+#| message: false
+#| warning: false
+
+grid_widths_km <- c(10, 10.6, 11.2, 11.8, 12.5, 13.2, 14, 15, 16, 17, 18, 19, 20, 21.2, 22.4, 23.6,
+                    25, 26.5, 28, 30, 31.5, 33.5, 35.5, 37.5, 40, 42.5, 45, 47.5, 50, 53, 56, 60,
+                    63, 67, 71, 75, 80, 85, 90, 95, 100, 106, 112, 118, 125, 132, 140, 150,
+                    160, 170, 180, 190, 200, 212, 224, 236, 250, 265, 280, 300, 315)
+grid_buffers_km <- 1:30
+n_placements <- 500   # random grid placements per width
+max_bias     <- 0.2   # largest acceptable climate bias
+stop_after   <- 5     # buffers in a row above max_bias that end the search
+
+effects_s <- tibble(
+  y      = c("off_mean", "on_slope"),
+  label  = c("Ice-off", "Ice-on trend"),
+  unit   = c("days per 10 points developed", "days per decade per 10 points developed"),
+  window = c("spring", "fall"),
+  trend  = c(FALSE, TRUE),
+  finer  = c("t_spring_base_01", "t_fall_trend_01"))
+
+# % developed by buffer, per 10 points
+sl <- model_lakes
+D  <- buffer_wide[match(sl$lake_id, buffer_wide$lake_id), as.character(grid_buffers_km)] %>% as.matrix() / 10
+keep <- rowSums(is.finite(D)) == ncol(D)
+sl <- sl[keep, ]
+D  <- D[keep, , drop = FALSE]
+
+# hexagon of every lake in a grid of a given width and origin
+lakes_xy <- st_as_sf(sl %>% select(lake_id, lon, lat), coords = c("lon", "lat"), crs = 4326) %>% st_transform(5070)
+bb <- st_bbox(lakes_xy)
+assign_hex <- function(size_km, origin) {
+  area <- st_as_sfc(st_bbox(c(xmin = origin[[1]], ymin = origin[[2]], xmax = bb[["xmax"]] + 2 * size_km * 1000,
+                              ymax = bb[["ymax"]] + 2 * size_km * 1000), crs = st_crs(lakes_xy)))
+  grid <- st_make_grid(area, cellsize = size_km * 1000, square = FALSE, offset = origin)
+  vapply(st_intersects(lakes_xy, grid), function(i) if (length(i)) i[1] else NA_integer_, 1L)
+}
+# n random placements of every width
+place_grids <- function(widths, n, seed) {
+  set.seed(seed)
+  p <- crossing(size_km = widths, offset = seq_len(n)) %>%
+    mutate(origin = map(size_km, ~ c(bb[["xmin"]], bb[["ymin"]]) - (1 + runif(2)) * .x * 1000))
+  plan(multisession, workers = n_workers)
+  H <- do.call(cbind, future_lapply(seq_len(nrow(p)), function(i) assign_hex(p$size_km[i], p$origin[[i]]),
+                                    future.seed = TRUE, future.chunk.size = 20))
+  plan(sequential)
+  stopifnot(!anyNA(H))
+  list(lake_id = sl$lake_id, placements = select(p, -origin), H = H, origins = p$origin)
+}
+```
+
+The hexagon of every lake in every placement of every width (30,500 grids). Note: the following chunk takes about 6 minutes on 14 cores.
+
+```{r}
+#| message: false
+#| warning: false
+#| eval: false
+#| label: hexagon-placements
+
+grids <- place_grids(grid_widths_km, n_placements, 2026)
+saveRDS(grids, file.path(model_dir, "hexagon_placements.rds"))
+```
+
+```{r}
+#| message: false
+#| warning: false
+
+grids <- readRDS(file.path(model_dir, "hexagon_placements.rds"))
+stopifnot(identical(grids$lake_id, sl$lake_id))
+placements <- grids$placements
+H <- grids$H
+
+# model matrices per effect
+design <- map(seq_len(nrow(effects_s)), function(i) {
+  o <- effects_s[i, ]
+  d <- sl %>% mutate(y = .data[[o$y]], bg = .data[[paste0("t_", o$window, "_base")]], warm = .data[[paste0("t_", o$window, "_trend")]])
+  rows <- which(is.finite(d$y) & is.finite(d$bg) & is.finite(d$warm) & is.finite(d[[o$finer]]))
+  X <- model.matrix(as.formula(paste("~ ag10 + elev + log_area + log_depth + splines::ns(bg, df = 3) + rec_mid",
+                                     if (o$trend) "+ warm" else "")), d[rows, ])[, -1, drop = FALSE]
+  list(rows = rows, y = d$y[rows], X = X, Z = as.matrix(d[rows, c(o$finer, "lat", "lon")]))
+})
+
+# development effect and partial R-squared in one placement (demeaned least squares)
+fit_placement <- function(ds, hex, cols) {
+  M  <- fixest::demean(cbind(ds$y, D[ds$rows, cols, drop = FALSE], ds$X, ds$Z), f = hex[ds$rows])
+  yd <- M[, 1]
+  Dd <- M[, 1 + seq_along(cols), drop = FALSE]
+  Xd <- M[, 1 + length(cols) + seq_len(ncol(ds$X)), drop = FALSE]
+  Zd <- M[, 1 + length(cols) + ncol(ds$X) + seq_len(ncol(ds$Z)), drop = FALSE]
+  rss <- function(m) sum(m$residuals^2)
+  r0  <- c(rss(lm.fit(Xd, yd)), rss(lm.fit(cbind(Xd, Zd), yd)))
+  t(vapply(seq_along(cols), function(j) {
+    a <- lm.fit(cbind(Dd[, j], Xd), yd)
+    b <- lm.fit(cbind(Dd[, j], Xd, Zd), yd)
+    c(a$coefficients[[1]], b$coefficients[[1]], 1 - rss(a) / r0[1], 1 - rss(b) / r0[2])
+  }, numeric(4)))
+}
+
+# check the shortcut against feols
+chk_i <- which(placements$size_km == 80)[1]
+chk_d <- sl[design[[1]]$rows, ] %>%
+  mutate(y = off_mean, bg = t_spring_base, hex = H[design[[1]]$rows, chk_i], dev = D[design[[1]]$rows, 10])
+chk_rhs  <- "ag10 + elev + log_area + log_depth + splines::ns(bg, df = 3) + rec_mid + t_spring_base_01 + lat + lon | hex"
+chk_full <- feols(as.formula(paste("y ~ dev +", chk_rhs)), chk_d, notes = FALSE)
+chk_red  <- feols(as.formula(paste("y ~", chk_rhs)), chk_d, notes = FALSE)
+chk_s    <- fit_placement(design[[1]], H[, chk_i], 10)[1, ]
+stopifnot(abs(coef(chk_full)[["dev"]] - chk_s[2]) < 1e-8,
+          abs(1 - sum(resid(chk_full)^2) / sum(resid(chk_red)^2) - chk_s[4]) < 1e-8)
+
+# all placements for a batch of buffers, in parallel
+fit_batch <- function(cols, des = design, effs = effects_s) {
+  blocks <- split(seq_len(nrow(placements)), ceiling(seq_len(nrow(placements)) / ceiling(nrow(placements) / (4 * n_workers))))
+  jobs <- lapply(blocks, function(b) list(p = b, H = H[, b, drop = FALSE]))
+  res <- future_lapply(jobs, function(job) {
+    fixest::setFixest_nthreads(1)
+    do.call(rbind, lapply(seq_along(des), function(i) {
+      do.call(rbind, lapply(seq_along(job$p), function(k) cbind(i, cols, job$p[k], fit_placement(des[[i]], job$H[, k], cols))))
+    }))
+  }, future.seed = TRUE, future.chunk.size = 1)
+  m <- do.call(rbind, res)
+  tibble(outcome = effs$y[m[, 1]], buffer_km = grid_buffers_km[m[, 2]], size_km = placements$size_km[m[, 3]],
+         offset = placements$offset[m[, 3]], estimate = m[, 4], estimate_finer = m[, 5], pr2 = m[, 6], pr2_finer = m[, 7])
+}
+se_mean <- function(x) sd(x, na.rm = TRUE) / sqrt(sum(is.finite(x)))
+# climate bias of every fit, and its mean by effect, buffer and width
+summarise_buffers <- function(eff, effs = effects_s) {
+  eff <- eff %>%
+    group_by(outcome, buffer_km) %>%
+    mutate(ref = median(estimate[between(size_km, 30, 190)], na.rm = TRUE),
+           shift_share = abs(estimate - estimate_finer) / abs(ref)) %>%
+    ungroup()
+  by_effect <- eff %>%
+    group_by(outcome, buffer_km, size_km) %>%
+    summarise(bias = mean(shift_share, na.rm = TRUE), bias_se = se_mean(shift_share),
+              estimate = mean(estimate, na.rm = TRUE), pr2 = mean(pr2_finer, na.rm = TRUE), pr2_se = se_mean(pr2_finer),
+              .groups = "drop")
+  largest <- by_effect %>%
+    group_by(buffer_km, size_km) %>%
+    summarise(largest = max(bias), limiting = effs$label[match(outcome[which.max(bias)], effs$y)], .groups = "drop")
+  list(effects = eff, by_effect = by_effect, largest = largest)
+}
+```
+
+The search over buffers, five at a time, until the stop rule ends it. Note: the following chunk takes about 2 minutes on 14 cores.
+
+```{r}
+#| message: false
+#| warning: false
+#| eval: false
+#| label: scale-search
+
+plan(multisession, workers = n_workers)
+all_eff <- list()
+stopped_at <- NA_real_
+for (start in seq(1, length(grid_buffers_km), by = stop_after)) {
+  cols <- start:min(length(grid_buffers_km), start + stop_after - 1)
+  all_eff[[length(all_eff) + 1]] <- fit_batch(cols)
+  verdict <- summarise_buffers(bind_rows(all_eff))$largest %>%
+    group_by(buffer_km) %>%
+    summarise(meets = min(largest) <= max_bias, .groups = "drop") %>%
+    arrange(buffer_km)
+  run <- 0
+  for (k in seq_len(nrow(verdict))) {
+    run <- if (verdict$meets[k]) 0 else run + 1
+    if (run == stop_after) { stopped_at <- verdict$buffer_km[k]; break }
   }
+  if (!is.na(stopped_at)) break
+}
+plan(sequential)
+search <- list(lake_id = sl$lake_id, effects = bind_rows(all_eff), stopped_at = stopped_at)
+saveRDS(search, file.path(model_dir, "scale_search.rds"))
+```
+
+```{r}
+#| message: false
+#| warning: false
+
+search <- readRDS(file.path(model_dir, "scale_search.rds"))
+s <- summarise_buffers(search$effects)
+last_buffer <- if (is.na(search$stopped_at)) max(s$largest$buffer_km) else search$stopped_at
+s <- map(s, ~ filter(.x, buffer_km <= last_buffer))
+```
+
+### Fitted curves and the chosen buffer and width
+
+```{r}
+#| message: false
+#| warning: false
+
+lw_fine      <- seq(log10(min(grid_widths_km)), log10(max(grid_widths_km)), length.out = 400)
+used_buffers <- sort(unique(s$by_effect$buffer_km))
+surface_grid <- crossing(lw = lw_fine, buffer_km = used_buffers)
+weights_tab  <- s$by_effect %>% transmute(outcome, buffer_km, size_km, w_bias = (bias / bias_se)^2, w_pr2 = 1 / pr2_se^2)
+
+# smooth mean bias and partial R-squared over width and buffer
+fit_surfaces <- function(cells) {
+  cells <- cells %>%
+    inner_join(weights_tab, by = c("outcome", "buffer_km", "size_km")) %>%
+    mutate(lw = log10(size_km)) %>%
+    filter(is.finite(bias), bias > 0, is.finite(w_bias), is.finite(w_pr2))
+  k_b <- min(6, length(used_buffers) - 1)
+  map_dfr(effects_s$y, function(o) {
+    d  <- cells %>% filter(outcome == o)
+    g1 <- gam(log(bias) ~ te(lw, buffer_km, k = c(10, k_b), bs = "cr"), data = d, weights = w_bias / mean(w_bias), method = "REML")
+    g2 <- gam(pr2 ~ te(lw, buffer_km, k = c(10, k_b), bs = "cr"), data = d, weights = w_pr2 / mean(w_pr2), method = "REML")
+    surface_grid %>% mutate(outcome = o, bias = exp(as.numeric(predict(g1, surface_grid))), pr2 = as.numeric(predict(g2, surface_grid)))
+  })
+}
+# chosen pair: a buffer and a width that are each best given the other
+choose_scale <- function(surf) {
+  best_w <- surf %>%
+    group_by(outcome, buffer_km) %>%
+    slice_min(bias, n = 1, with_ties = FALSE) %>%
+    ungroup() %>%
+    mutate(width_km = 10^lw, meets = bias <= max_bias)
+  best_b <- surf %>%
+    filter(bias <= max_bias) %>%
+    group_by(outcome, lw) %>%
+    slice_max(pr2, n = 1, with_ties = FALSE) %>%
+    ungroup() %>%
+    transmute(outcome, lw, fit_buffer_km = buffer_km)
+  pick <- best_w %>%
+    filter(meets) %>%
+    left_join(best_b, by = c("outcome", "lw")) %>%
+    mutate(fit_gap = abs(fit_buffer_km - buffer_km)) %>%
+    group_by(outcome) %>%
+    slice_min(fit_gap, n = 1, with_ties = TRUE) %>%
+    slice_max(pr2, n = 1, with_ties = FALSE) %>%
+    ungroup()
+  list(best_w = best_w, pick = pick)
+}
+scale_fit <- choose_scale(fit_surfaces(s$by_effect))
+```
+
+The chosen buffer and width for each effect, written to `output/local/chosen_buffer_and_width.csv`. The buffers for the ice-on trend and the mean ice-off are the buffers of the ice-on and ice-off random forests, respectively.
+
+```{r}
+#| message: false
+#| warning: false
+chosen <- scale_fit$pick %>%
+  transmute(outcome, effect = effects_s$label[match(outcome, effects_s$y)], buffer_km, width_km, lowest_bias = bias, partial_r2 = pr2)
+write_csv(chosen, file.path(local_dir, "chosen_buffer_and_width.csv"))
+```
+
+## Choosing the hexagon width
+
+The main analyses compare the SDs and trends of ice-on and ice-off among lakes within the same hexagon, all at a single hexagon width. The climate-bias test is run for these four metrics at buffer widths of 1-30 km, using the same grid placements as above (no stop rule). The width is chosen as the one at which the largest of the four climate biases (mean over the 500 placements for each width, with land cover within 10 km of the shore) is smallest (Methods and Results, *Selection of spatial scale to assess land cover influence while accounting for climate and geographic location*; Appendix S1: Section S6).
+
+```{r}
+#| message: false
+#| warning: false
+
+effects_r <- tibble(
+  y      = c("on_sd", "off_sd", "on_slope", "off_slope"),
+  label  = c("Ice-on SD", "Ice-off SD", "Ice-on trend", "Ice-off trend"),
+  unit   = c("days", "days", "days/decade", "days/decade"),
+  window = c("fall", "spring", "fall", "spring"),
+  trend  = c(FALSE, FALSE, TRUE, TRUE)) %>%
+  mutate(finer = paste0("t_", window, if_else(trend, "_trend", "_base"), "_01"))   # SD: baseline; trend: warming rate
+design_r <- map(seq_len(nrow(effects_r)), function(i) {
+  o <- effects_r[i, ]
+  d <- sl %>% mutate(y = .data[[o$y]], bg = .data[[paste0("t_", o$window, "_base")]], warm = .data[[paste0("t_", o$window, "_trend")]])
+  rows <- which(is.finite(d$y) & is.finite(d$bg) & is.finite(d$warm) & is.finite(d[[o$finer]]))
+  X <- model.matrix(as.formula(paste("~ ag10 + elev + log_area + log_depth + splines::ns(bg, df = 3) + rec_mid",
+                                     if (o$trend) "+ warm" else "")), d[rows, ])[, -1, drop = FALSE]
+  list(rows = rows, y = d$y[rows], X = X, Z = as.matrix(d[rows, c(o$finer, "lat", "lon")]))
+})
+```
+
+Note: the following chunk takes about 2 minutes on 14 cores (30 buffers × 30,500 placements × 4 metrics). It saves the mean climate bias of each metric, buffer, and width (the fits themselves take about 100 MB).
+
+```{r}
+#| message: false
+#| warning: false
+#| eval: false
+#| label: scale-search-regional
+
+plan(multisession, workers = n_workers)
+search_r <- fit_batch(seq_along(grid_buffers_km), design_r, effects_r)
+plan(sequential)
+s_r <- summarise_buffers(search_r, effects_r)
+saveRDS(list(lake_id = sl$lake_id, by_effect = s_r$by_effect), file.path(model_dir, "scale_search_regional.rds"))
+```
+
+```{r}
+#| message: false
+#| warning: false
+s_r <- readRDS(file.path(model_dir, "scale_search_regional.rds"))
+stopifnot(identical(s_r$lake_id, sl$lake_id))
+# fixed 200 km blocks for clustered standard errors
+block <- assign_hex(200, c(bb[["xmin"]], bb[["ymin"]]) - 200 * 1000)
+```
+
+The common width is the one at which the largest of the four mean biases (10 km buffer) is smallest; the biases by width are written to `output/local/common_width_bias.csv`.
+
+```{r}
+#| message: false
+#| warning: false
+# largest of the four biases at each width (10 km buffer)
+width_choice <- s_r$by_effect %>%
+  filter(buffer_km == 10) %>%
+  select(outcome, size_km, bias) %>%
+  pivot_wider(names_from = outcome, values_from = bias) %>%
+  mutate(largest = pmax(on_sd, off_sd, on_slope, off_slope))
+common_width <- width_choice$size_km[which.min(width_choice$largest)]
+write_csv(width_choice, file.path(local_dir, "common_width_bias.csv"))
+```
+
+## Comparing lakes within the same hexagon
+
+Lakes are compared only with lakes in the same 125 km hexagon (hexagon fixed effects, `fixest`). The SD or Sen's slope of each event is regressed on the share of developed land within 10 km of the shore (per 10 percentage points), along with cultivated land, elevation, lake area and maximum depth (both log-transformed), the baseline temperature (natural spline, 3 df), the mid-year of the record, and, for trends, the warming rate. Each model is fitted on all 500 placements of the 125 km grid (seed 2027), with standard errors clustered in fixed 200 km blocks. Two checks follow: the models are refitted with ERA5-Land temperature, latitude, and longitude added, and with developed land within 1-30 km of the shore (Appendix S1: Figure S5).
+
+Note: the following chunk takes about 3 minutes on 14 cores.
+
+```{r}
+#| message: false
+#| warning: false
+#| eval: false
+#| label: effects-125km
+# 500 placements of the 125 km grid (drawn with three other widths to keep the seed-2027 origins)
+pg_125 <- place_grids(c(86.9, 101, common_width, 134), n_placements, 2027)
+keep_125 <- which(pg_125$placements$size_km == common_width)
+grids_125 <- list(lake_id = sl$lake_id, width_km = common_width, H = pg_125$H[, keep_125], origins = pg_125$origins[keep_125])
+saveRDS(grids_125, file.path(model_dir, "hexagon_placements_125km.rds"))
+
+# development effect at buffer b in one set of hexagons
+fit_within_b <- function(o, hex, b = 10, models = c("as modeled", "with finer climate")) {
+  d <- sl %>%
+    mutate(y = .data[[o$y]], bg = .data[[paste0("t_", o$window, "_base")]], warm = .data[[paste0("t_", o$window, "_trend")]],
+           hex = hex, block = block, dev = D[, match(b, grid_buffers_km)]) %>%
+    filter(is.finite(y), is.finite(bg), is.finite(warm), is.finite(.data[[o$finer]]))
+  ctrl <- paste("ag10 + elev + log_area + log_depth + splines::ns(bg, df = 3) + rec_mid", if (o$trend) "+ warm" else "")
+  map_dfr(models, function(model) {
+    rhs <- paste("dev +", ctrl, if (model == "with finer climate") paste("+", o$finer, "+ lat + lon") else "")
+    m <- fixest::feols(as.formula(paste("y ~", rhs, "| hex")), data = d, cluster = ~ block, notes = FALSE)
+    tibble(model, estimate = coef(m)[["dev"]], se = fixest::se(m)[["dev"]], n_lakes = nobs(m))
+  })
+}
+run_jobs <- function(jobs, fn, size = 50) {
+  bind_rows(future_lapply(split(seq_len(nrow(jobs)), ceiling(seq_len(nrow(jobs)) / size)), function(idx) {
+    fixest::setFixest_nthreads(1)
+    map_dfr(idx, fn)
+  }, future.seed = TRUE, future.chunk.size = 1))
+}
+
+plan(multisession, workers = n_workers)
+# four metrics at 10 km, with and without the finer climate
+jobs_m <- crossing(m = seq_len(nrow(effects_r)), p = seq_len(ncol(grids_125$H)))
+eff_125 <- run_jobs(jobs_m, function(j) {
+  fit_within_b(effects_r[jobs_m$m[j], ], grids_125$H[, jobs_m$p[j]]) %>%
+    mutate(outcome = effects_r$y[jobs_m$m[j]], p = jobs_m$p[j])
+})
+# four metrics with land cover from 1-30 km
+jobs_b <- crossing(m = seq_len(nrow(effects_r)), p = seq_len(ncol(grids_125$H)), b = grid_buffers_km)
+eff_125_buffers <- run_jobs(jobs_b, function(j) {
+  fit_within_b(effects_r[jobs_b$m[j], ], grids_125$H[, jobs_b$p[j]], b = jobs_b$b[j], models = "as modeled") %>%
+    mutate(outcome = effects_r$y[jobs_b$m[j]], p = jobs_b$p[j], buffer_km = jobs_b$b[j])
+}, size = 200)
+plan(sequential)
+saveRDS(list(sig = list(lake_id = sl$lake_id, width_km = common_width), eff = eff_125, buffers = eff_125_buffers),
+        file.path(model_dir, "effects_125km.rds"))
+```
+
+```{r}
+#| message: false
+#| warning: false
+res_125 <- readRDS(file.path(model_dir, "effects_125km.rds"))
+stopifnot(identical(res_125$sig$lake_id, sl$lake_id), res_125$sig$width_km == common_width)
+# mean over placements, median SE, share with p < 0.05
+summarise_placements <- function(e, ...) {
+  e %>%
+    group_by(...) %>%
+    summarise(effect = mean(estimate), se = median(se), share_p05 = mean(2 * pnorm(-abs(estimate / se)) < 0.05),
+              n_lakes = median(n_lakes), n_placements = n(), .groups = "drop") %>%
+    mutate(lo = effect - 1.96 * se, hi = effect + 1.96 * se)
+}
+effects_125 <- summarise_placements(res_125$eff, outcome, model) %>%
+  mutate(label = effects_r$label[match(outcome, effects_r$y)]) %>%
+  arrange(match(outcome, effects_r$y), model)
+buffers_125 <- summarise_placements(res_125$buffers, outcome, buffer_km) %>%
+  mutate(label = effects_r$label[match(outcome, effects_r$y)])
+write_csv(effects_125, file.path(local_dir, "within_hexagon_effects_125km.csv"))
+write_csv(buffers_125, file.path(local_dir, "within_hexagon_effects_by_buffer_125km.csv"))
+```
+
+How many hexagons and lakes enter the comparison in each placement of the 125 km grid: a lake alone in its hexagon adds nothing to a within-hexagon comparison (Results, *Selection of spatial scale to assess land cover influence while accounting for climate and geographic location*). The counts are written to `output/local/hexagons_per_placement_125km.csv`.
+
+```{r}
+#| message: false
+#| warning: false
+grids_125 <- readRDS(file.path(model_dir, "hexagon_placements_125km.rds"))
+stopifnot(identical(grids_125$lake_id, sl$lake_id))
+placement_counts <- map_dfr(seq_len(ncol(grids_125$H)), function(p) {
+  n_in <- table(grids_125$H[, p])
+  tibble(placement = p, hexagons = length(n_in), multi_lake_hexagons = sum(n_in >= 2), lakes_compared = sum(n_in[n_in >= 2]))
+})
+write_csv(placement_counts, file.path(local_dir, "hexagons_per_placement_125km.csv"))
+```
+
+## Night and day temperature around developed lakes
+
+CRU TS (0.5°) describes the regional climate; it cannot show warmth around developed land. Daymet interpolates station records to 1 km, so it can. For each lake, Daymet daily minimum (night) and maximum (day) temperatures are averaged over the 1991-2019 seasons in four windows (October-December, December-February, February-April and November-March).
+
+Urban heat islands are mainly a night effect: buildings and pavement release stored heat after sunset, so minimum temperatures rise more than maximum temperatures. A warmer regional climate raises both. If, among lakes at the same regional temperature and elevation, more developed lakes have warmer nights but not warmer days, that is a heat-island signature rather than a "further south" effect (Methods, *Local associations between land cover and ice phenology*; Appendix S1: Section S7).
+
+The test compares lakes within the hexagons of the 125 km grid (fixed effects) in all 500 placements, with every lake with Daymet data, including those without a depth. The covariates are cultivated land, elevation, lake area and the CRU TS background temperature (spline). The grids retain their origins, so the lakes of the scale search remain in the same hexagons. In each placement, lakes are resampled by whole hexagons 100 times (each hexagon copy is its own group); the 95% interval and p-value are derived from 50,000 pooled resamples, and the estimate is the mean across placements (Appendix S1: Figure S6).
+
+```{r}
+#| message: false
+#| warning: false
+# lake means of Daymet night and day and CRU TS background temperature, 1991-2019
+local_clim <- daymet %>%
+  pivot_wider(names_from = var, values_from = value) %>%
+  inner_join(climate %>% filter(var == "tave") %>% select(lake_id, window, year, bg = value), by = c("lake_id", "window", "year")) %>%
+  filter(is.finite(tmean), is.finite(bg)) %>%
+  group_by(lake_id, window) %>%
+  summarise(across(c(tmin, tmax, tmean, bg), mean), seasons = n(), .groups = "drop")
+```
+
+Note: the following chunk takes about 3 minutes on 14 cores.
+
+```{r}
+#| message: false
+#| warning: false
+#| eval: false
+#| label: night-test-125km
+
+grids_125 <- readRDS(file.path(model_dir, "hexagon_placements_125km.rds"))
+# hexagon of every lake in each 125 km grid
+night_lakes <- local_lakes %>% filter(is.finite(lon), is.finite(lat))
+night_xy <- st_as_sf(night_lakes %>% select(lake_id, lon, lat), coords = c("lon", "lat"), crs = 4326) %>% st_transform(5070)
+night_top <- pmax(st_bbox(night_xy)[c("xmax", "ymax")], bb[c("xmax", "ymax")])
+hex_of_xy <- function(xy, size_km, origin, top) {
+  area <- st_as_sfc(st_bbox(c(xmin = origin[[1]], ymin = origin[[2]], xmax = top[[1]] + 2 * size_km * 1000,
+                              ymax = top[[2]] + 2 * size_km * 1000), crs = st_crs(xy)))
+  grid <- st_make_grid(area, cellsize = size_km * 1000, square = FALSE, offset = origin)
+  vapply(st_intersects(xy, grid), function(i) if (length(i)) i[1] else NA_integer_, 1L)
+}
+plan(multisession, workers = n_workers)
+H_night <- do.call(cbind, future_lapply(grids_125$origins, function(o) hex_of_xy(night_xy, grids_125$width_km, o, night_top),
+                                        future.chunk.size = 20))
+plan(sequential)
+# check: the lakes of the scale search are grouped as in its grids
+same_groups <- function(a, b) n_distinct(paste(a, b)) == n_distinct(a) && n_distinct(paste(a, b)) == n_distinct(b)
+in_search <- match(grids_125$lake_id, night_lakes$lake_id)
+stopifnot(!anyNA(H_night), all(vapply(seq_len(ncol(H_night)), function(p) same_groups(grids_125$H[, p], H_night[in_search, p]), TRUE)))
+
+# within-hexagon effect of developed land on night and day temperature
+night_fe <- function(d) {
+  c(tmin = coef(fixest::feols(tmin ~ dev10 + ag10 + elev + log_area + splines::ns(bg, df = 3) | hex, d, notes = FALSE))[["dev10"]],
+    tmax = coef(fixest::feols(tmax ~ dev10 + ag10 + elev + log_area + splines::ns(bg, df = 3) | hex, d, notes = FALSE))[["dev10"]])
+}
+# resample whole hexagons; each copy of a hexagon is its own group
+hex_resamples <- function(d, fn, reps) {
+  parts <- split(seq_len(nrow(d)), d$hex, drop = TRUE)
+  t(vapply(seq_len(reps), function(r) {
+    pick <- sample(length(parts), length(parts), replace = TRUE)
+    bd <- d[unlist(parts[pick]), ]
+    bd$hex <- rep(seq_along(pick), lengths(parts[pick]))
+    tryCatch(fn(bd), error = function(e) c(tmin = NA_real_, tmax = NA_real_))
+  }, c(tmin = 0, tmax = 0)))
+}
+night_data_125 <- map(set_names(names(window_labels)), function(w) {
+  night_lakes %>%
+    select(lake_id, dev10, ag10, log_area, elev) %>%
+    inner_join(local_clim %>% filter(window == w), by = "lake_id") %>%
+    filter(if_all(c(dev10, ag10, log_area, elev, bg, tmin, tmax), is.finite)) %>%
+    mutate(row = match(lake_id, night_lakes$lake_id))
+})
+jobs_n <- crossing(w = names(window_labels), p = seq_len(ncol(H_night)))
+plan(multisession, workers = n_workers)
+set.seed(2026)
+night_runs <- future_lapply(split(seq_len(nrow(jobs_n)), ceiling(seq_len(nrow(jobs_n)) / 10)), function(idx) {
+  fixest::setFixest_nthreads(1)
+  lapply(idx, function(j) {
+    d <- night_data_125[[jobs_n$w[j]]]
+    d$hex <- H_night[d$row, jobs_n$p[j]]
+    list(w = jobs_n$w[j], p = jobs_n$p[j], n_lakes = nrow(d), n_hex = n_distinct(d$hex),
+         estimate = night_fe(d), resamples = hex_resamples(d, night_fe, 100))
+  })
+}, future.seed = TRUE, future.chunk.size = 1)
+plan(sequential)
+saveRDS(list(sig = list(lake_id = night_lakes$lake_id, width_km = grids_125$width_km), runs = unlist(night_runs, recursive = FALSE)),
+        file.path(model_dir, "night_test_125km.rds"))
+```
+
+```{r}
+#| message: false
+#| warning: false
+
+night_125_runs <- readRDS(file.path(model_dir, "night_test_125km.rds"))$runs
+night_125 <- map_dfr(names(window_labels), function(w) {
+  runs <- keep(night_125_runs, ~ .x$w == w)
+  est  <- colMeans(do.call(rbind, map(runs, "estimate")))
+  res  <- do.call(rbind, map(runs, "resamples"))
+  map_dfr(c("tmin", "tmax"), function(v) {
+    r <- res[is.finite(res[, v]), v]
+    tibble(window = window_labels[[w]], term = v, estimate = est[[v]], lo = quantile(r, 0.025), hi = quantile(r, 0.975),
+           p_resample = min(1, 2 * min(mean(r > 0), mean(r < 0))), n_resamples = length(r),
+           n_lakes = median(map_dbl(runs, "n_lakes")), n_hex = median(map_dbl(runs, "n_hex")))
+  })
+})
+write_csv(night_125, file.path(local_dir, "night_test_125km.csv"))
+```
+
+# Random forests of ice-on and ice-off
+
+This part asks how much land cover contributes to random forests of ice-on and ice-off, using land cover within 1-300 km of the shore, with and without the lake's latitude and longitude (Results, *Land cover explained little variation in ice phenology*; Appendix S1: Section S8). It uses local data and buffers.
+
+## Forests with and without land cover
+
+The random forest is fitted for each event with its machine-learning dataset: CRU TS temperature, precipitation and cloud cover in the event's window (ice-on September-February, ice-off December-May), lake shape (shoreline development, shoreline length, area) and land cover in the season's NLCD year. Three versions per event: no land cover, land cover within 10 km, and land cover within the event's own buffer chosen above (6 km for ice-on, 4 km for ice-off).
+
+**Spatiotemporal test split.** `ranger` tuned by grid search (mtry 2-5, 100-600 trees) with leave-location-and-time-out cross-validation (100 km hexagonal blocks, 10 time folds), and a test set of 20% of the lake-years in each block × time-fold cell. Test lake-years therefore share lakes, blocks and years with the training lake-years, so the test scores are optimistic (Appendix S1: Section S8). The random seeds are fixed. Reported: test R², RMSE and MAE, grouped permutation importance (50 permutations; Appendix S1: Figure S7), and the partial dependence and accumulated local effects (ALE) of % developed (Appendix S1: Figure S8). ALE uses only nearby observations, so unlike partial dependence it does not average over combinations that do not occur (heavily forested lakes at warm temperatures).
+
+```{r}
+#| message: false
+#| warning: false
+
+rf_res   <- 5     # tuning grid resolution
+rf_folds <- 10    # tuning folds
+rf_B     <- 50    # permutations for importance
+land_vars  <- c("Developed", "Forest", "Planted_Cultivated")
+morph_vars <- c("Shore_dev", "shore_len", "lake_area")
+meteo_vars <- c("tave", "precip", "cloud")
+
+# land cover of each lake-year at buffer b
+with_buffer <- function(d, b) {
+  d %>%
+    select(-any_of(land_vars)) %>%
+    mutate(nlcd_year = nearest_year(year, nlcd_years)) %>%
+    inner_join(buffer_shares %>% filter(buffer_km == b) %>% select(-buffer_km), by = c("lake_id", "nlcd_year")) %>%
+    select(-nlcd_year)
+}
+
+# spatiotemporal test split, tuning and explanation
+fit_rf <- function(d, target, features, id) {
+  d <- d %>% select(all_of(c(target, features, "lon", "lat", "year"))) %>% na.omit() %>% as_tibble()
+  set.seed(2332)
+  pts <- st_as_sf(d %>% select(lon, lat), coords = c("lon", "lat"), crs = 4326)
+  sp  <- suppressMessages(suppressWarnings(cv_spatial(x = pts, size = 100000, k = 10, hexagon = TRUE, selection = "random",
+                                                      iteration = 100, biomod2 = FALSE, seed = 20086, plot = FALSE,
+                                                      progress = FALSE, report = FALSE)))
+  d$space_id <- sp$folds_ids
+  set.seed(7834)
+  d <- d[sample(nrow(d)), ] %>% arrange(year) %>% mutate(time_quantile = ntile(year, 10), row = row_number())
+  test  <- d %>% group_by(space_id, time_quantile) %>% slice_sample(prop = 0.20) %>% ungroup()
+  train <- d %>% filter(!row %in% test$row)
+  tsk_ice <- TaskRegrST$new(id = id, backend = train %>% select(-year, -row), target = target,
+                         coords_as_features = FALSE, coordinate_names = c("lon", "lat"), crs = 4326)
+  tsk_ice$set_col_roles("time_quantile", roles = "time")
+  tsk_ice$set_col_roles("space_id", roles = "space")
+  lrn_rf <- lrn("regr.ranger", mtry = to_tune(2:min(5, length(features))), num.trees = to_tune(100, 600), num.threads = 1)
+  rf_at_model <- auto_tuner(tuner = tnr("grid_search", resolution = rf_res, batch_size = 50), learner = lrn_rf,
+                   resampling = rsmp("sptcv_cstf", folds = rf_folds), measure = msr("regr.rmse"))
+  set.seed(2723)
+  rf_at_model$train(tsk_ice)
+  pred <- rf_at_model$predict_newdata(test)
+  sse  <- sum((pred$response - pred$truth)^2)
+  perf <- tibble(id, target, n_train = nrow(train), n_test = nrow(test), mtry = as.integer(rf_at_model$tuning_result$mtry),
+                 num_trees = rf_at_model$tuning_result$num.trees, r2 = 1 - sse / sum((pred$truth - mean(pred$truth))^2),
+                 rmse = sqrt(sse / nrow(test)), mae = mean(abs(pred$response - pred$truth)))
+  # importance and profiles on the test set
+  explainer_rf <- DALEX::explain(model = rf_at_model$learner$model, data = as.data.frame(test[, features]), y = test[[target]],
+                         verbose = FALSE, label = id,
+                         predict_function = function(m, newdata) predict(m, data = newdata, num.threads = n_workers)$predictions)
+  groups <- list(Weather = intersect(meteo_vars, features), `Land cover` = intersect(land_vars, features),
+                 `Lake shape` = intersect(morph_vars, features))
+  set.seed(42)
+  vi_indiv <- DALEX::model_parts(explainer_rf, type = "difference", B = rf_B)
+  set.seed(43)
+  vi_grouped <- DALEX::model_parts(explainer_rf, type = "difference", B = rf_B, variable_groups = groups[lengths(groups) > 0])
+  imp <- bind_rows(as_tibble(vi_indiv) %>% mutate(kind = "variable"), as_tibble(vi_grouped) %>% mutate(kind = "group")) %>%
+    filter(!variable %in% c("_full_model_", "_baseline_"), permutation != 0) %>%
+    group_by(kind, variable) %>%
+    summarise(rmse_increase = mean(dropout_loss), lo = quantile(dropout_loss, 0.1), hi = quantile(dropout_loss, 0.9), .groups = "drop") %>%
+    mutate(id = id, .before = 1)
+  prof <- NULL
+  if ("Developed" %in% features) {
+    prof <- map_dfr(c("partial", "accumulated"), function(type) {
+      set.seed(44)
+      as_tibble(DALEX::model_profile(explainer_rf, variables = "Developed", type = type, N = 2000, grid_points = 40)$agr_profiles) %>%
+        transmute(id = id, type, x = `_x_`, yhat = `_yhat_`)
+    }) %>%
+      filter(between(x, quantile(train$Developed, 0.05), quantile(train$Developed, 0.95)))
+  }
+  list(perf = perf, imp = imp, prof = prof)
+}
+
+own_buffer <- setNames(chosen$buffer_km[match(c("on_slope", "off_mean"), chosen$outcome)], c("on", "off"))
+rf_specs <- events %>%
+  mutate(own_km = unname(own_buffer[event])) %>%
+  crossing(version = c("no land cover", "10 km", "own buffer")) %>%
+  mutate(buffer_km = case_when(version == "10 km" ~ 10, version == "own buffer" ~ own_km, TRUE ~ NA_real_)) %>%
+  filter(!(version == "own buffer" & (is.na(buffer_km) | buffer_km == 10))) %>%
+  mutate(id = paste(target, gsub(" ", "_", version), sep = "_"))
+```
+
+Note: the following chunk trains and explains six random forests and takes about 15 minutes on 14 cores.
+
+```{r}
+#| message: false
+#| warning: false
+#| eval: false
+#| label: rf-fits
+
+for (i in seq_len(nrow(rf_specs))) {
+  sp <- rf_specs[i, ]
+  d <- ml_data[[sp$target]]
+  feats <- c(meteo_vars, morph_vars)
+  if (sp$version != "no land cover") {
+    if (sp$version == "own buffer") d <- with_buffer(d, sp$buffer_km)
+    feats <- c(feats, land_vars)
+  }
+  plan(multisession, workers = n_workers)
+  fit <- fit_rf(d, sp$target, feats, sp$id)
+  plan(sequential)
+  saveRDS(fit, file.path(model_dir, sprintf("rf_%s.rds", sp$id)))
+}
+```
+
+Load the trained forests: test performance, grouped permutation importance (Appendix S1: Figure S7), and the effect of % developed (Appendix S1: Figure S8).
+
+```{r}
+#| message: false
+#| warning: false
+#| fig.width: 12
+#| fig.height: 8
+#| fig.align: "center"
+
+rf_fits <- map(rf_specs$id, ~ readRDS(file.path(model_dir, sprintf("rf_%s.rds", .x))))
+rf_perf <- bind_rows(map(rf_fits, "perf")) %>% left_join(rf_specs %>% select(id, label, version, buffer_km), by = "id")
+rf_imp  <- bind_rows(map(rf_fits, "imp")) %>% left_join(rf_specs %>% select(id, label, version, buffer_km), by = "id")
+rf_prof <- bind_rows(map(rf_fits, "prof")) %>% left_join(rf_specs %>% select(id, label, version, buffer_km), by = "id")
+write_csv(rf_perf, file.path(local_dir, "rf_performance.csv"))
+write_csv(rf_imp, file.path(local_dir, "rf_importance.csv"))
+write_csv(rf_prof, file.path(local_dir, "rf_developed_profiles.csv"))
+
+version_cols <- c("10 km" = "#2a78d6", "own buffer" = "#eb6834")
+p_imp <- rf_imp %>%
+  filter(kind == "group", version != "no land cover", label %in% events$label) %>%
+  mutate(label = factor(label, events$label),
+         version = if_else(version == "own buffer", paste0("own buffer (", buffer_km, " km)"), version)) %>%
+  ggplot(aes(rmse_increase, variable, fill = variable)) +
+  geom_col(width = 0.7) +
+  geom_errorbar(aes(xmin = lo, xmax = hi), width = 0.25, orientation = "y") +
+  facet_wrap(~ label + version, ncol = 2, scales = "free_x") +
+  scale_fill_manual(values = c("Weather" = "#2a78d6", "Land cover" = "#eb6834", "Lake shape" = "#1baf7a"), guide = "none") +
+  labs(x = "Increase in test RMSE when the group is permuted (days; bars: 10-90% of permutations)", y = NULL,
+       title = "Grouped permutation importance") +
+  theme_bw(base_size = 15)
+p_prof <- rf_prof %>%
+  filter(label %in% events$label) %>%
+  mutate(label = factor(label, events$label),
+         type = recode(type, partial = "Partial dependence", accumulated = "Accumulated local effects")) %>%
+  group_by(id, type) %>%
+  mutate(change = yhat - yhat[which.min(x)]) %>%
+  ungroup() %>%
+  ggplot(aes(x, change, color = version, linetype = type)) +
+  geom_hline(yintercept = 0, linetype = 3) +
+  geom_line(linewidth = 0.8) +
+  facet_wrap(~ label, scales = "free") +
+  scale_color_manual(values = version_cols, name = NULL) +
+  scale_linetype_manual(values = c("Accumulated local effects" = 1, "Partial dependence" = 2), name = NULL) +
+  guides(color = guide_legend(order = 1), linetype = guide_legend(order = 2)) +
+  labs(x = "% developed (5th-95th percentile of training lake-years)", y = "Change in prediction (days)",
+       title = "Random forests: effect of % developed") +
+  theme_bw(base_size = 15) +
+  theme(legend.position = "bottom")
+p_imp
+p_prof
+ggsave("output/figures/Figure_S7_importance.png", p_imp, width = 13, height = 7, dpi = 300)
+ggsave("output/figures/Figure_S8_developed_profiles.png", p_prof, width = 10, height = 5.5, dpi = 300)
+```
+
+## Land cover once the forests know where a lake is
+
+The within-hexagon comparisons hold the regional climate fixed by comparing each lake only with lakes in its own hexagon, and the clusters differ mainly in climate. The forests have no such control: every lake-season is compared with all others, so their land-cover shares can carry the regional contrast instead of the land around each lake. Latitude and longitude play the part of the hexagon here. If the land-cover shares stand in for where a lake is, adding the lake's location should remove their gain, and any land-cover signal that survives should be in ice-on, the event tied to development within hexagons.
+
+The forests for ice-on and ice-off are refitted with land cover from 1-300 km, once with climate and lake shape only (CRU weather for the event window, lake shape) and once with latitude and longitude added. Each event retains its tuned 10 km settings and the spatiotemporal split (five seeds), on the lake-seasons complete at every buffer. The gain is the R² of a forest with land cover minus that of the same forest without it, seed by seed (Appendix S1: Figure S9, Table S7).
+
+For % developed, partial dependence and accumulated local effects (ALE) are compared in the forest with latitude and longitude and land cover within 10 km, with the tuned number of predictors tried at each split and with every predictor tried at each split (Appendix S1: Section S8). ALE here is Apley and Zhu's estimator on 20 quantile bins of the training lake-seasons; it uses only lake-seasons near each level of development, whereas DALEX's accumulated profile used above smooths over neighboring values.
+
+```{r}
+#| message: false
+#| warning: false
+
+rf_buffers <- c(1:30, seq(35, 150, 5), seq(160, 300, 10))   # land-cover buffers of the location test (km)
+rf_seeds   <- 2723 + 0:4                                     # five seeds for the spatiotemporal split
+# land cover within the buffers of the location test
+all_shares <- buffer_shares %>% filter(buffer_km %in% rf_buffers)
+scores <- function(y, p) tibble(r2 = 1 - sum((y - p)^2) / sum((y - mean(y))^2), rmse = sqrt(mean((y - p)^2)), mae = mean(abs(y - p)))
+
+loc_buffers <- intersect(c(1, 3, 10, 30, 60, 100, 150, 200, 240, 280, 300), rf_buffers)
+loc_sets <- list(`Climate + lake shape` = character(0), `+ latitude and longitude` = c("lat", "lon"))
+
+# ALE (Apley and Zhu 2020) on quantile bins
+ale_1d <- function(fit, X, v, K = 20) {
+  z <- unique(quantile(X[[v]], seq(0, 1, length.out = K + 1), type = 1))
+  bin <- pmax(1, findInterval(X[[v]], z, rightmost.closed = TRUE, left.open = TRUE))
+  lo <- X
+  hi <- X
+  lo[[v]] <- z[bin]
+  hi[[v]] <- z[bin + 1]
+  dl <- predict(fit, hi, num.threads = n_workers)$predictions - predict(fit, lo, num.threads = n_workers)$predictions
+  step <- tapply(dl, factor(bin, levels = seq_len(length(z) - 1)), mean)
+  step[is.na(step)] <- 0
+  acc <- c(0, cumsum(step))
+  n <- tabulate(bin, length(z) - 1)
+  tibble(x = z, ale = acc - sum((acc[-1] + acc[-length(acc)]) / 2 * n) / sum(n))
+}
+
+# one event's forests with and without location and land cover
+location_fits <- function(ev_target) {
+  tn <- rf_perf %>% filter(target == ev_target, version == "10 km")
+  fit_ev <- function(d, rows, feats, seed, m = as.integer(tn$mtry)) {
+    ranger(x = d[rows, feats], y = d$y[rows], num.trees = tn$num_trees, mtry = min(m, length(feats)),
+           num.threads = n_workers, seed = seed)
+  }
+  base <- ml_data[[ev_target]] %>%
+    select(lake_id, year, lon, lat, y = all_of(ev_target), all_of(c(meteo_vars, morph_vars))) %>%
+    na.omit() %>%
+    mutate(nlcd_year = nearest_year(year, nlcd_years))
+  versions <- map(set_names(rf_buffers), function(b) {
+    base %>% left_join(all_shares %>% filter(buffer_km == b) %>% select(-buffer_km), by = c("lake_id", "nlcd_year"))
+  })
+  keep <- Reduce(`&`, map(versions, ~ complete.cases(.x[, land_vars])))
+  versions <- map(versions[as.character(loc_buffers)], ~ .x[keep, ])
+  d <- base[keep, ]
+  # spatiotemporal split, as above
+  set.seed(2332)
+  pts <- st_as_sf(d %>% select(lon, lat), coords = c("lon", "lat"), crs = 4326)
+  sp  <- suppressMessages(suppressWarnings(cv_spatial(x = pts, size = 100000, k = 10, hexagon = TRUE, selection = "random",
+                                                      iteration = 100, biomod2 = FALSE, seed = 20086, plot = FALSE,
+                                                      progress = FALSE, report = FALSE)))
+  set.seed(7834)
+  sh <- d %>% mutate(orig = row_number(), space_id = sp$folds_ids)
+  sh <- sh[sample(nrow(sh)), ] %>% arrange(year) %>% mutate(time_quantile = ntile(year, 10))
+  test_ev  <- (sh %>% group_by(space_id, time_quantile) %>% slice_sample(prop = 0.20) %>% ungroup())$orig
+  train_ev <- setdiff(seq_len(nrow(d)), test_ev)
+  eval_ev <- function(dd, feats) {
+    split <- map_dfr(rf_seeds, function(sd) {
+      scores(dd$y[test_ev], predict(fit_ev(dd, train_ev, feats, sd), dd[test_ev, feats], num.threads = n_workers)$predictions) %>%
+        mutate(seed = sd)
+    })
+    list(split = split)
+  }
+  res <- list(rows = nrow(d), fits = list())
+  for (s in names(loc_sets)) for (v in c("none", as.character(loc_buffers))) {
+    key <- paste(s, v, sep = " | ")
+    res$fits[[key]] <- eval_ev(if (v == "none") d else versions[[v]], c(meteo_vars, morph_vars, loc_sets[[s]], if (v != "none") land_vars))
+  }
+  saveRDS(res, file.path(model_dir, sprintf("rf_location_%s.rds", ev_target)))
+  # PDP and ALE of % developed at 10 km, with the tuned mtry and with all predictors
+  dd <- versions[["10"]]
+  feats <- c(meteo_vars, morph_vars, loc_sets[["+ latitude and longitude"]], land_vars)
+  X <- as.data.frame(dd[train_ev, feats])
+  q <- quantile(X$Developed, c(0.05, 0.95))
+  shape <- map_dfr(unique(c(as.integer(tn$mtry), length(feats))), function(m) {
+    fit <- fit_ev(dd, train_ev, feats, rf_seeds[1], m)
+    p <- pdp::partial(fit, pred.var = "Developed", train = X, pred.grid = data.frame(Developed = q), type = "regression",
+                      pred.fun = function(object, newdata) mean(predict(object, newdata, num.threads = n_workers)$predictions))
+    a <- ale_1d(fit, X, "Developed")
+    tibble(model = "+ latitude and longitude", buffer_km = 10, mtry = m, from_pct = q[[1]], to_pct = q[[2]],
+           pdp_days = diff(p$yhat), ale_days = diff(approx(a$x, a$ale, q, ties = mean)$y))
+  })
+  saveRDS(shape, file.path(model_dir, sprintf("rf_location_developed_%s.rds", ev_target)))
+}
+```
+
+Note: the following chunk fits 132 forest versions and takes about 20 minutes on 14 cores.
+
+```{r}
+#| message: false
+#| warning: false
+#| eval: false
+#| label: location-fits
+
+for (ev in events$target) location_fits(ev)
+```
+
+The gain from land cover with and without location (Appendix S1: Figure S9, drawn in *Figures and tables*), and the effect of % developed.
+
+```{r}
+#| message: false
+#| warning: false
+
+# gain = R-squared with land cover minus without, per seed
+location_gains <- function(ev_target) {
+  res <- readRDS(file.path(model_dir, sprintf("rf_location_%s.rds", ev_target)))
+  imap_dfr(res$fits, function(fv, key) {
+    k <- str_split_fixed(key, " \\| ", 2)
+    f0 <- res$fits[[paste(k[1], "none", sep = " | ")]]
+    fv$split %>%
+      inner_join(f0$split, by = "seed", suffix = c("", "_0")) %>%
+      transmute(eval = "Spatiotemporal test split", r2, gain = r2 - r2_0) %>%
+      mutate(model = k[1], land_cover = k[2])
+  }) %>%
+    mutate(target = ev_target)
+}
+loc_summary <- map_dfr(events$target, location_gains) %>%
+  mutate(buffer_km = suppressWarnings(as.numeric(land_cover))) %>%
+  group_by(target, model, eval, land_cover, buffer_km) %>%
+  summarise(r2 = mean(r2), gain_lo = min(gain), gain_hi = max(gain), gain = mean(gain), .groups = "drop") %>%
+  left_join(events %>% select(target, label), by = "target")
+write_csv(loc_summary, file.path(local_dir, "rf_location_test.csv"))
+loc_tab <- loc_summary %>%
+  group_by(label, eval, model) %>%
+  summarise(r2_no_land_cover = r2[land_cover == "none"],
+            gain_10km = gain[land_cover == "10"],
+            largest_gain = max(gain[land_cover != "none"]),
+            at_km = buffer_km[land_cover != "none"][which.max(gain[land_cover != "none"])], .groups = "drop") %>%
+  arrange(factor(label, events$label), eval, desc(model))
+
+loc_developed <- map_dfr(events$target, ~ readRDS(file.path(model_dir, sprintf("rf_location_developed_%s.rds", .x))) %>%
+                           mutate(target = .x)) %>%
+  left_join(events %>% select(target, label), by = "target") %>%
+  select(label, model, buffer_km, mtry, from_pct, to_pct, pdp_days, ale_days)
+write_csv(loc_developed, file.path(local_dir, "rf_location_developed.csv"))
+```
+
+With only climate and lake shape, land cover improves both forests, and the gain grows with the buffer. Once latitude and longitude are in the forest, land cover adds almost nothing to ice-off at any buffer, and small buffers make the prediction worse. Only ice-on shows a small gain from land cover over 100-300 km and none from 10 km. Partial dependence and ALE of % developed disagree once location is in the forest, and ALE shrinks when every predictor is tried at each split, so the gain in prediction, not the shape of these curves, tests whether land cover carries information. Of the two forests, ice-on is the one in which land cover still indicates something beyond location, which fits the within-hexagon link between development and the ice-on trend.
+
+## Scale of each variable in the within-hexagon analyses and the random forests
+
+The spatial unit and temporal resolution of each variable in the within-hexagon analyses and the random forests (Appendix S1: Table S2).
+
+```{r}
+#| message: false
+#| warning: false
+
+variable_scales_local <- tribble(
+  ~Variable,                                      ~`Spatial unit`,                   ~Time,                                                        ~Source,
+  "Ice-on, ice-off (random forests)",              "lake",                            "season",                                                     "CLIC, Minnesota DNR",
+  "Ice metrics (lake SD, mean, Theil-Sen trend)", "lake",                            "over the lake's seasons",                                    "CLIC, Minnesota DNR",
+  "Land cover around the lake",                   "lake: 1-30 km from the shore (30 m pixels), 35-300 km (240 m and 480 m overviews)", "NLCD year of each season; lake mean over its seasons in models of lake metrics", "Annual NLCD",
+  "Temperature, precipitation, cloud (random forests)", "0.5° CRU cell of the lake", "season (event's window)",                                    "CRU TS 4.10",
+  "Latitude and longitude (finer-climate check, location test)", "lake",             "time-invariant",                                             "lake coordinates of the ML datasets",
+  "Background temperature",                       "0.5° CRU cell of the lake",       "1991-2020 mean of the event's window",                       "CRU TS 4.10",
+  "Warming rate",                                 "0.5° CRU cell of the lake",       "Theil-Sen trend over the lake's seasons",                    "CRU TS 4.10",
+  "Finer climate",                                "0.1° ERA5-Land cell of the lake", "1991-2020 mean or trend over the lake's seasons",            "ERA5-Land",
+  "Night and day temperature (min, max)",         "1 km Daymet pixel of the lake",   "mean of 1991-2019 seasons in the window",                    "Daymet V4",
+  "Elevation",                                    "1 km Daymet pixel of the lake",   "time-invariant",                                             "Daymet V4",
+  "Lake area, shoreline length and development",  "lake",                            "time-invariant",                                             "LAGOS-US LOCUS",
+  "Maximum depth",                                "lake",                            "time-invariant",                                             "LAGOS-US DEPTH",
+  "Hexagon",                                      "equal-area hexagons of 10-315 km (125 km in the main analyses)", "time-invariant",      "this study")
+write_csv(variable_scales_local, "output/tables/Table_S2_variable_scales.csv")
+```
+
+# Figures and tables
+
+The figures in the manuscript and Appendix S1, and the tables in Appendix S1, are drawn from the outputs above (no titles; captions are in the manuscript). Figure 1 and Appendix S1: Figure S1 are diagrams and are not drawn here. The figures are written to `output/figures/` and the tables to `output/tables/`, named by number. Appendix S1: Figures S2, S7, and S8 are drawn in the analysis sections above.
+
+```{r}
+#| message: false
+#| warning: false
+
+setwd(here::here())
+fig_dir <- "output/figures"
+tab_dir <- "output/tables"
+
+cluster_short <- c("Highly urbanized" = "Highly\nurbanized", "Urbanized" = "Urbanized",
+                   "Agricultural" = "Agri-\ncultural", "Forested" = "Forested")
+model_cols <- c("Before" = "grey55", "After climate is included" = "#2a78d6")
+theme_ms <- theme_bw(base_size = 17) +
+  theme(strip.text = element_text(face = "bold"), strip.background = element_rect(fill = "grey93", color = NA),
+        panel.grid.minor = element_blank(), legend.position = "bottom", legend.title = element_blank(),
+        plot.tag = element_text(face = "bold"))
+metric_titles <- c("Ice-on SD" = "Ice-on SD (days)", "Ice-off SD" = "Ice-off SD (days)",
+                 "Ice-on trend" = "Ice-on trend (days/decade)", "Ice-off trend" = "Ice-off trend (days/decade)")
+model_labels <- c("Regional climate (CRU TS 0.5°)", "+ ERA5-Land 0.1°, latitude and longitude")
+```
+
+**Figure 2.** The four landscape clusters: a) profiles (radar plot), b) PCA biplot of the hexagons, c) map of the clusters with the study lakes, and d) latitude and winter temperature of the lakes in each cluster.
+
+```{r}
+#| message: false
+#| warning: false
+#| fig.width: 16
+#| fig.height: 19
+#| fig.align: "center"
+
+# a) radar chart of the cluster means
+pretty_labels <- c(Developed_mean = "Developed land", Forest_mean = "Forest land",
+                   Planted_Cultivated_mean = "Planted/\nCultivated\nland", night_light_mean = "Night light\nintensity",
+                   total_waste_discharged_m3_d = "Waste water\ndischarge", footprint_mean = "Human footprint",
+                   influance_mean = "Human influence", population_mean = "Population",
+                   nonrenewable_total_capacity_mw = "Non-\nrenewable\nenergy", road_density_mean = "Road density",
+                   renewable_total_capacity_mw = "Renewable energy")
+safe_minmax <- function(x) {
+  if (all(is.na(x))) return(x)
   rng <- range(x, na.rm = TRUE)
-  if (diff(rng) == 0) {
-    return(rep(0, length(x)))
-  } # constant column -> zeros
+  if (diff(rng) == 0) return(rep(0, length(x)))
   (x - rng[1]) / (rng[2] - rng[1])
 }
-
-hex_scaled <- hex_for_radar %>%
-  mutate(across(all_of(var_cols), safe_minmax))
-
-# Cluster-level means on scaled variables
-cluster_means <- hex_scaled %>%
+radar_df <- hexs_clustered %>%
+  filter(!is.na(cluster)) %>%
+  select(cluster, all_of(cluster_vars)) %>%
+  mutate(across(all_of(cluster_vars), safe_minmax)) %>%
   group_by(cluster) %>%
-  summarise(
-    across(all_of(var_cols), ~ mean(.x, na.rm = TRUE)),
-    .groups = "drop"
-  ) %>%
-  rename(group = cluster)
+  summarise(across(all_of(cluster_vars), ~ mean(.x, na.rm = TRUE)), .groups = "drop") %>%
+  mutate(cluster = factor(cluster_names[as.character(cluster)], cluster_names))
+names(radar_df) <- c("group", unname(pretty_labels[cluster_vars]))
+p_radar <- ggradar::ggradar(radar_df, grid.min = 0, grid.mid = 0.5, grid.max = 1, values.radar = c("0    ", "0.5", "1.0"),
+                            group.line.width = 1.5, group.point.size = 3, background.circle.colour = "#faedcd",
+                            gridline.mid.colour = "darkgrey", gridline.min.linetype = 2, axis.label.size = 4.5,
+                            grid.label.size = 4, gridline.label.offset = 0.1, legend.position = "bottom")
+# cluster shapes for the radar points
+radar_pts <- which(vapply(p_radar$layers, function(l) inherits(l$geom, "GeomPoint"), logical(1)))
+p_radar$layers[[radar_pts]]$mapping$shape <- p_radar$layers[[radar_pts]]$mapping$colour
+p_radar <- p_radar +
+  scale_color_manual(values = cluster_cols_n, breaks = unname(cluster_names), name = NULL) +
+  scale_shape_manual(values = cluster_shapes, breaks = unname(cluster_names), name = NULL) +
+  theme(legend.text = element_text(size = 13))
 
-# Coustom labels for radar chart axes
-pretty_labels <- c(
-  Developed_mean = "Developed land",
-  Forest_mean = "Forest land",
-  Planted_Cultivated_mean = "Planted/\nCultivated\nland",
-  night_light_mean = "Night light\nintensity",
-  total_waste_discharged_m3_d = "Waste water\ndischarge",
-  footprint_mean = "Human footprint",
-  influance_mean = "Human influence",
-  population_mean = "Population",
-  nonrenewable_total_capacity_mw = "Non-\nrenewable\nenergy",
-  road_density_mean = "Road density",
-  renewable_total_capacity_mw = "Renewable energy"
-)
+# b) PCA biplot of the hexagons
+pca5 <- prcomp(hexs_clustered %>% select(-hex_id, -cluster), scale. = TRUE)
+pca_var <- round(100 * pca5$sdev^2 / sum(pca5$sdev^2), 1)
+write_csv(tibble(component = c("PC1", "PC2"), variance_pct = pca_var[1:2]), file.path(regional_dir, "pca_variance.csv"))
+pca_groups <- factor(cluster_names[as.character(hexs_clustered$cluster)], cluster_names)
+bp_tmp <- fviz_pca_biplot(pca5, geom.ind = "point", habillage = pca_groups, palette = unname(cluster_cols),
+                          label = "var", repel = FALSE)
+gb <- ggplot_build(bp_tmp)
+lab_idx <- which(vapply(gb$data, function(d) "label" %in% names(d), logical(1)))[1]
+var_pos <- gb$data[[lab_idx]] %>%
+  transmute(orig = as.character(label), Axis.1 = x, Axis.2 = y) %>%
+  mutate(label = gsub("\n", " ", pretty_labels[orig]))
+p_pca <- fviz_pca_biplot(pca5, geom.ind = "point", pointsize = 2.5, habillage = pca_groups, mean.point = FALSE,
+                         palette = unname(cluster_cols), addEllipses = TRUE, ellipse.level = 0.75, label = "none",
+                         col.var = "grey40", repel = FALSE) +
+  ggrepel::geom_text_repel(data = var_pos, aes(x = Axis.1, y = Axis.2, label = label), color = "#1f78b4",
+                           fontface = "bold", size = 3.8, seed = 42, max.overlaps = Inf, box.padding = 0.25,
+                           point.padding = 0.1, inherit.aes = FALSE) +
+  scale_color_manual(values = cluster_cols_n, breaks = unname(cluster_names), name = NULL) +
+  scale_fill_manual(values = cluster_cols_n, breaks = unname(cluster_names), name = NULL) +
+  scale_shape_manual(values = cluster_shapes, breaks = unname(cluster_names), name = NULL) +
+  labs(title = NULL, x = paste0("PC1 (", pca_var[1], "%)"), y = paste0("PC2 (", pca_var[2], "%)")) +
+  theme_bw(base_size = 15) +
+  theme(legend.position = "bottom", legend.title = element_blank())
 
-radar_df <- cluster_means
-names(radar_df) <- c("group", unname(pretty_labels[var_cols]))
+# c) map of the clusters and lakes
+hex_shapes_clustered_t <- hex_shapes_clustered %>%
+  filter(hex_id %in% ice_sf_clustered$hex_id) %>%
+  mutate(cluster_name = factor(cluster_names[as.character(cluster)], cluster_names))
+states <- st_as_sf(maps::map("state", plot = FALSE, fill = TRUE)) %>% st_make_valid() %>% st_transform(st_crs(hex_shapes_clustered_t))
+map_box <- st_bbox(hex_shapes_clustered_t)
+p_lakes_map <- ggplot() +
+  geom_sf(data = states, fill = "grey97", color = "grey60", linewidth = 0.3) +
+  geom_sf(data = hex_shapes_clustered_t, aes(fill = cluster_name), color = "grey40", alpha = 0.8) +
+  geom_sf(data = ice_sf %>% filter(!is.na(cluster)) %>% st_transform(st_crs(hex_shapes_clustered_t)) %>%
+            mutate(cluster_name = factor(cluster_names[as.character(cluster)], cluster_names)),
+          aes(shape = cluster_name), size = 1.1, color = "grey10") +
+  scale_fill_manual(values = cluster_cols_n, breaks = unname(cluster_names), name = NULL) +
+  scale_shape_manual(values = cluster_shapes, breaks = unname(cluster_names), name = NULL) +
+  coord_sf(xlim = map_box[c("xmin", "xmax")], ylim = map_box[c("ymin", "ymax")]) +
+  theme_bw(base_size = 15) +
+  theme(legend.position = "bottom")
 
-# Create radar chart using ggradar with custom styling and colors for each cluster.
-p_radar <- ggradar(
-  plot.data = radar_df,
-  grid.min = 0,
-  grid.mid = 0.5,
-  grid.max = 1,
-  values.radar = c("0    ", "0.5", "1.0"),
-  group.line.width = 2,
-  group.point.size = 3,
-  background.circle.colour = "#faedcd",
-  gridline.mid.colour = "darkgrey",
-  gridline.min.linetype = 2,
-  axis.label.size = 5,
-  grid.label.size = 4,
-  gridline.label.offset = 0.1,
-  legend.position = "bottom",
-  legend.title = "Cluster"
-) +
-  scale_colour_manual(values = unname(cluster_cols)) +
-  scale_fill_manual(values = alpha(unname(cluster_cols), 0.25)) +
-  labs(
-    title = "Cluster characteristcs",
-    subtitle = "Normalized means per variable (0–1)"
-  ) +
-  theme(
-    plot.title = element_text(face = "bold",size = 18),
-    legend.title = element_text(size = 14, face = "bold"),
-    legend.text = element_text(size = 12),
-    plot.subtitle = element_text(size = 13)
-  )
+# d) latitude and winter temperature of the lakes by cluster
+fig2d <- ice_sf_sd %>%
+  mutate(cluster = factor(as.character(cluster_name), cluster_names)) %>%
+  select(cluster, `Latitude (°N)` = lat, `Winter (Dec-Feb) temperature (°C)` = t_djf_base) %>%
+  pivot_longer(-cluster) %>%
+  ggplot(aes(cluster, value, fill = cluster)) +
+  geom_boxplot(outlier.size = 0.8, width = 0.7) +
+  facet_wrap(~ name, scales = "free_y") +
+  scale_fill_manual(values = cluster_cols_n, guide = "none") +
+  scale_x_discrete(labels = cluster_short) +
+  labs(x = NULL, y = NULL) +
+  theme_ms
 
-p_radar
+fig2 <- (p_radar + p_pca) / p_lakes_map / fig2d + plot_layout(heights = c(1, 1.1, 0.75)) +
+  plot_annotation(tag_levels = "a")
+fig2
+ggsave(file.path(fig_dir, "Figure_2_clusters_and_climate.png"), fig2, width = 16, height = 19, dpi = 300)
 ```
 
-## Investigating the distribution of ice phenology metrics across clusters
+**Figure 3.** Climate bias of the within-hexagon development effect by hexagon width, for each metric and the largest of the four.
 
 ```{r}
 #| message: false
 #| warning: false
+#| fig.width: 11
+#| fig.height: 7
+#| fig.align: "center"
 
-# Calculate standard deviation and sens slopes of ice on and ice off dates for each lake and assign cluster labels to each lake.
-hexs_for_join <- hex_shapes_clustered_t %>%
-  select(cluster)
+bias_widths <- s_r$by_effect %>%
+  filter(buffer_km == 10) %>%
+  transmute(label = effects_r$label[match(outcome, effects_r$y)], size_km, bias) %>%
+  bind_rows(width_choice %>% transmute(label = "Largest of the four", size_km, bias = largest)) %>%
+  mutate(label = factor(label, c(effects_r$label, "Largest of the four")))
+at_common <- bias_widths %>% filter(size_km == common_width)
+fig3 <- ggplot(bias_widths, aes(size_km, 100 * bias)) +
+  geom_hline(yintercept = 20, linetype = 2, color = "grey40") +
+  geom_vline(xintercept = common_width, color = "#2a78d6", linewidth = 0.8, alpha = 0.5) +
+  geom_line(color = "grey45", linewidth = 1) +
+  geom_point(data = at_common, color = "#2a78d6", size = 4) +
+  geom_text(data = at_common, aes(y = 78, label = paste0(round(100 * bias), "%")), color = "#2a78d6",
+            fontface = "bold", size = 6, hjust = 1.15) +
+  facet_wrap(~ label, ncol = 3) +
+  scale_x_log10(breaks = c(10, 20, 50, 125, 300)) +
+  coord_cartesian(ylim = c(0, 90)) +
+  labs(x = "Hexagon width (km, log scale)", y = "Climate bias of the development effect (%)") +
+  theme_ms
+fig3
+ggsave(file.path(fig_dir, "Figure_3_hexagon_width.png"), fig3, width = 11, height = 7, dpi = 300)
+```
 
-ice_sf_clustered <- st_join(
-  ice_sf,
-  hexs_for_join,
-  join = st_within,
-  left = TRUE
-)
+**Figure 4.** The lakes, the developed land within 10 km of their shores, and one placement of the 125 km hexagons.
 
-slope_or_na <- function(x, y, min_n = 2) {
-  x <- x[is.finite(x)]
-  if (length(x) >= min_n) zyp.sen(x ~ y)$coefficients[2] else NA_real_
+```{r}
+#| message: false
+#| warning: false
+#| fig.width: 11
+#| fig.height: 6.5
+#| fig.align: "center"
+
+# lakes and the hexagons of the first grid placement
+lakes_5070 <- local_lakes %>%
+  filter(is.finite(lon), is.finite(lat), is.finite(Developed)) %>%
+  st_as_sf(coords = c("lon", "lat"), crs = 4326) %>%
+  st_transform(5070)
+origin_1 <- grids_125$origins[[1]]
+lakes_box <- st_bbox(lakes_5070)
+grid_area <- st_as_sfc(st_bbox(c(xmin = origin_1[[1]], ymin = origin_1[[2]],
+                                 xmax = lakes_box[["xmax"]] + 2 * common_width * 1000,
+                                 ymax = lakes_box[["ymax"]] + 2 * common_width * 1000), crs = st_crs(5070)))
+grid_1 <- st_sf(geometry = st_make_grid(grid_area, cellsize = common_width * 1000, square = FALSE, offset = origin_1))
+grid_1 <- grid_1[lengths(st_intersects(grid_1, lakes_5070)) > 0, ]
+states_5070 <- st_as_sf(maps::map("state", plot = FALSE, fill = TRUE)) %>% st_make_valid() %>% st_transform(5070)
+grid_box <- st_bbox(grid_1)
+fig4 <- ggplot() +
+  geom_sf(data = states_5070, fill = "grey97", color = "grey60", linewidth = 0.3) +
+  geom_sf(data = grid_1, fill = NA, color = "grey30", linewidth = 0.45) +
+  geom_sf(data = lakes_5070 %>% arrange(Developed), aes(color = Developed), size = 1.4) +
+  scale_color_viridis_c(option = "mako", direction = -1, end = 0.9, trans = "sqrt", breaks = c(1, 5, 10, 25, 50),
+                         name = "Developed land within 10 km of the shore (%)") +
+  coord_sf(xlim = grid_box[c("xmin", "xmax")], ylim = grid_box[c("ymin", "ymax")]) +
+  theme_ms +
+  theme(legend.title = element_text(size = 14), legend.key.width = unit(2.2, "cm")) +
+  guides(color = guide_colorbar(title.position = "top", title.hjust = 0.5))
+fig4
+ggsave(file.path(fig_dir, "Figure_4_lakes_and_hexagons.png"), fig4, width = 11, height = 6.5, dpi = 300)
+```
+
+**Appendix S1: Figure S3.** Cluster differences from forested lakes before and after each lake's climate is included.
+
+```{r}
+#| message: false
+#| warning: false
+#| fig.width: 11
+#| fig.height: 7.4
+#| fig.align: "center"
+
+s3_metrics <- c(on_sd = "Ice-on SD (days)", off_sd = "Ice-off SD (days)", on_slope = "Ice-on trend (days/decade)",
+                  off_slope = "Ice-off trend (days/decade)")
+fig_s3 <- cluster_contrasts %>%
+  filter(y %in% names(s3_metrics)) %>%
+  mutate(metric = factor(s3_metrics[y], s3_metrics),
+         when = factor(if_else(model == "cluster only", "Before", "After climate is included"), names(model_cols)),
+         cluster = factor(as.character(contrast), rev(cluster_names[1:3])),
+         sig = p < 0.05) %>%
+  ggplot(aes(estimate, cluster)) +
+  geom_vline(xintercept = 0, linetype = 2, color = "grey40") +
+  geom_errorbar(aes(xmin = lo, xmax = hi, color = when), orientation = "y", width = 0, linewidth = 0.6,
+                 position = position_dodge(width = 0.5)) +
+  geom_point(aes(color = when, fill = if_else(sig, when, NA)), shape = 21, size = 4, stroke = 1.4,
+             position = position_dodge(width = 0.5)) +
+  facet_wrap(~ metric, scales = "free_x") +
+  scale_color_manual(values = model_cols) +
+  scale_fill_manual(values = model_cols, na.value = "white", guide = "none") +
+  labs(x = "Difference from forested lakes (95% CI)", y = NULL) +
+  theme_ms
+fig_s3
+ggsave(file.path(fig_dir, "Figure_S3_cluster_differences.png"), fig_s3, width = 11, height = 7.4, dpi = 300)
+```
+
+**Appendix S1: Figure S4.** The development effect within 125 km hexagons on the SDs and trends of ice-on and ice-off.
+
+```{r}
+#| message: false
+#| warning: false
+#| fig.width: 11
+#| fig.height: 5
+#| fig.align: "center"
+
+fig_s4 <- effects_125 %>%
+  filter(outcome %in% effects_r$y) %>%
+  mutate(label = factor(metric_titles[label], metric_titles),
+         model = factor(if_else(model == "as modeled", model_labels[1], model_labels[2]), rev(model_labels))) %>%
+  ggplot(aes(effect, model, color = model)) +
+  geom_vline(xintercept = 0, linetype = 2, color = "grey40") +
+  geom_pointrange(aes(xmin = lo, xmax = hi), size = 0.7, linewidth = 0.9) +
+  facet_wrap(~ label, scales = "free_x", nrow = 2) +
+  scale_color_manual(values = setNames(c("grey40", "#2a78d6"), model_labels), guide = "none") +
+  labs(x = "Effect of +10 percentage points developed land within 10 km (95% CI)", y = NULL) +
+  theme_ms
+fig_s4
+ggsave(file.path(fig_dir, "Figure_S4_within_hexagon_effects.png"), fig_s4, width = 11, height = 5, dpi = 300)
+```
+
+**Appendix S1: Figure S5.** The development effect within 125 km hexagons for land cover within 1-30 km of the shore.
+
+```{r}
+#| message: false
+#| warning: false
+#| fig.width: 11
+#| fig.height: 7
+#| fig.align: "center"
+
+fig_s5 <- buffers_125 %>%
+  mutate(label = factor(metric_titles[label], metric_titles)) %>%
+  ggplot(aes(buffer_km, effect)) +
+  geom_hline(yintercept = 0, color = "grey40") +
+  geom_vline(xintercept = 10, linetype = 2, color = "grey40") +
+  geom_ribbon(aes(ymin = lo, ymax = hi), fill = "#2a78d6", alpha = 0.2) +
+  geom_line(color = "#2a78d6", linewidth = 1) +
+  facet_wrap(~ label, scales = "free_y") +
+  labs(x = "Land-cover buffer (km from the shore)", y = "Effect of +10 percentage points developed land (95% CI)") +
+  theme_ms
+fig_s5
+ggsave(file.path(fig_dir, "Figure_S5_buffers.png"), fig_s5, width = 11, height = 7, dpi = 300)
+```
+
+**Appendix S1: Figure S6.** Night and day temperature around developed lakes within 125 km hexagons (Daymet).
+
+```{r}
+#| message: false
+#| warning: false
+#| fig.width: 11
+#| fig.height: 4.2
+#| fig.align: "center"
+
+term_cols <- c("Day (maximum)" = "#E69F00", "Night (minimum)" = "#0072B2")
+fig_s6 <- night_125 %>%
+  mutate(term = factor(recode(term, tmin = "Night (minimum)", tmax = "Day (maximum)"), names(term_cols)),
+         window = factor(window, window_labels)) %>%
+  ggplot(aes(estimate, term, color = term)) +
+  geom_vline(xintercept = 0, linetype = 2, color = "grey40") +
+  geom_pointrange(aes(xmin = lo, xmax = hi), size = 0.6, linewidth = 0.9) +
+  facet_wrap(~ window, nrow = 1) +
+  scale_x_continuous(breaks = c(0, 0.1)) +
+  scale_color_manual(values = term_cols, guide = "none") +
+  labs(x = "°C per +10 percentage points developed land within 10 km (95% CI)", y = NULL) +
+  theme_ms
+fig_s6
+ggsave(file.path(fig_dir, "Figure_S6_night_and_day.png"), fig_s6, width = 11, height = 4.2, dpi = 300)
+```
+
+**Appendix S1: Figure S9.** What land cover adds to each random forest, with and without the lake's location (spatiotemporal test split).
+
+```{r}
+#| message: false
+#| warning: false
+#| fig.width: 9
+#| fig.height: 5.2
+#| fig.align: "center"
+
+loc_cols <- c("Climate + lake shape" = "grey30", "Climate + lake shape + latitude/longitude" = "#2a78d6")
+loc_fig_data <- loc_summary %>%
+  filter(land_cover != "none", label %in% events$label) %>%
+  mutate(event = factor(label, events$label),
+         model = factor(if_else(model == "Climate + lake shape", names(loc_cols)[1], names(loc_cols)[2]), names(loc_cols)))
+loc_fig <- function(d) {
+  ggplot(d, aes(buffer_km, 100 * gain, color = model)) +
+    geom_hline(yintercept = 0, color = "grey40") +
+    geom_line(linewidth = 1.2) +
+    geom_point(size = 2.2) +
+    facet_wrap(~ event) +
+    scale_x_log10(breaks = c(1, 10, 100)) +
+    scale_color_manual(values = loc_cols) +
+    labs(x = "Land-cover buffer (km from the shore, log scale)", y = "Extra variation explained\nby land cover (%)") +
+    theme_ms
 }
-
-ice_sf_sd <- ice_sf_clustered %>%
-  group_by(lake_id) %>%
-  summarise(
-    cluster = first(cluster),
-    lat = first(lat),
-    lon = first(lon),
-    n_on = sum(is.finite(ice_on_doy_imputed)),
-    n_off = sum(is.finite(ice_off_doy_imputed)),
-    ice_on_sd = sd(ice_on_doy_imputed, na.rm = TRUE),
-    ice_off_sd = sd(ice_off_doy_imputed, na.rm = TRUE),
-    ice_on_slope = slope_or_na(ice_on_doy_imputed, year) * 10,
-    ice_off_slope = slope_or_na(ice_off_doy_imputed, year) * 10,
-    season_mid_slope = slope_or_na(
-      ice_on_doy_imputed +
-        round((ice_off_doy_imputed - ice_on_doy_imputed) / 2),
-      year
-    ) *
-      10,
-    .groups = "drop"
-  )
-
-knitr::kable(head(ice_sf_sd, 5), caption = "Top 5 rows of the ice sd and slope data")
+fig_s9 <- loc_fig(loc_fig_data %>% filter(grepl("^Spatiotemporal", eval)))
+fig_s9
+ggsave(file.path(fig_dir, "Figure_S9_location_test.png"), fig_s9, width = 9, height = 5.2, dpi = 300)
 ```
 
-Checking the distribution of ice phenology metrics (ice on and ice off date SD for each lake) across the clusters using boxplots and statistical tests (e.g., Kruskal-Wallis test) to identify significant differences between clusters.
+**Appendix S1: Table S7.**
 
 ```{r}
 #| message: false
 #| warning: false
-#| fig.width: 10
-#| fig.height: 8
-#| fig.align: "center"
-
-ice_sd_long <- ice_sf_sd %>%
-  pivot_longer(
-    cols = c(ice_on_sd, ice_off_sd),
-    names_to = "event",
-    values_to = "value"
-  ) %>%
-  mutate(
-    event = recode(event, ice_on_sd = "Ice-on SD", ice_off_sd = "Ice-off SD"),
-    cluster = factor(cluster)
-  ) %>%
-  st_drop_geometry()
-
-# Global KW per facet
-kw_sd <- ice_sd_long %>%
-  group_by(event) %>%
-  kruskal_test(value ~ cluster) %>%
-  mutate(p_label = paste0("KW p = ", signif(p, 3)))
-
-# Dunn post-hoc (pairwise) with BH correction
-dunn_sd <- ice_sd_long %>%
-  group_by(event) %>% # keep event as grouping variable
-  dunn_test(value ~ cluster, p.adjust.method = "BH") %>%
-  ungroup() %>% # drop grouping afterwards if you want
-  add_significance("p.adj")
-
-# y-positions for bars per facet
-ypos_sd <- ice_sd_long %>%
-  group_by(event) %>%
-  summarise(ymax = max(value, na.rm = TRUE)) %>%
-  mutate(.y_offset = (ymax - min(ice_sd_long$value, na.rm = TRUE)) * 0.08)
-
-# Build annotation df for ggpubr
-stat_sd <- dunn_sd %>%
-  left_join(ypos_sd, by = "event") %>%
-  group_by(event) %>%
-  arrange(p.adj) %>%
-  mutate(y.position = ymax + row_number() * .y_offset) %>%
-  ungroup() %>%
-  transmute(
-    event,
-    group1 = group1,
-    group2 = group2,
-    p.adj = p.adj,
-    p.adj.signif = p.adj.signif,
-    y.position = y.position
-  )
-
-
-# Counts per cluster (number of lakes) for x-axis labels
-cluster_counts <- ice_sf_sd %>%
-  st_drop_geometry() %>%
-  count(cluster) %>%
-  mutate(cluster = factor(cluster)) # keep as factor
-
-# Named label map like "1 (n=123)"
-cluster_label_map <- setNames(
-  paste0(as.character(cluster_counts$cluster), " (n=", cluster_counts$n, ")"),
-  as.character(cluster_counts$cluster)
-)
-# reorder explicitly
-kw_sd <- kw_sd %>%
-  mutate(event = factor(event, levels = c("Ice-on SD", "Ice-off SD"))) %>%
-  arrange(event)
-
-# rebuild subtitle in correct order
-subtitle_text <- paste(kw_sd$event, kw_sd$p_label) |>
-  paste(collapse = "   |   ")
-
-
-# SD plot with labels and significance annotations
-p_sd <- ggplot(ice_sd_long, aes(x = cluster, y = value, fill = cluster)) +
-  geom_boxplot(alpha = 1, outlier.shape = 21, outlier.fill = "white") +
-  facet_wrap(~ factor(event, c("Ice-on SD", "Ice-off SD")), scales = "free_y") +
-  scale_fill_manual(
-    values = cluster_cols,
-    name = "Cluster",
-    labels = cluster_label_map[names(cluster_cols)]
-  ) +
-  scale_x_discrete(labels = cluster_label_map) +
-  labs(
-    title = "Variation in ice-on and ice-off dates",
-    subtitle = paste(kw_sd$event, kw_sd$p_label) |> paste(collapse = "   |   "),
-    x = "Cluster",
-    y = "SD of day-of-year"
-  ) +
-  theme_minimal(base_size = 14) +
-  theme(
-    legend.position = "bottom",
-    legend.text = element_text(size = 15),
-    legend.title = element_text(size = 15, face = "bold"),
-    strip.text = element_text(face = "bold"),
-    panel.grid.major.x = element_blank(),
-    panel.background = element_rect(fill = "white", color = NA),
-    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.8)
-  ) +
-  stat_pvalue_manual(
-    data = stat_sd,
-    label = "p.adj.signif",
-    y.position = "y.position",
-    xmin = "group1",
-    xmax = "group2",
-    tip.length = 0.01,
-    bracket.size = 0.5,
-    inherit.aes = FALSE
-  )
-
-p_sd
+# Appendix S1, Table S7: gain from land cover, without and with location
+table_s7 <- loc_tab %>%
+  mutate(model = if_else(model == "Climate + lake shape", model, "+ latitude/longitude")) %>%
+  transmute(Event = label, Predictors = model, `R² without land cover (%)` = round(100 * r2_no_land_cover, 1),
+            `Gain at 10 km (%)` = round(100 * gain_10km, 1), `Largest gain (%)` = round(100 * largest_gain, 1), `At buffer (km)` = at_km)
+write_csv(table_s7, file.path(tab_dir, "Table_S7_location_test.csv"))
 ```
 
-Plotting the distribution of ice-on and ice-off trends (Theil–Sen slopes) across clusters using boxplots and statistical tests to identify significant differences between clusters.
+# Session information
 
 ```{r}
-#| message: false
-#| warning: false
-#| fig.width: 10
-#| fig.height: 8
-#| fig.align: "center"
-
-ice_slope_long <- ice_sf_sd %>%
-  pivot_longer(
-    cols = c(ice_on_slope, ice_off_slope),
-    names_to = "event",
-    values_to = "value"
-  ) %>%
-  mutate(
-    event = recode(
-      event,
-      ice_on_slope = "Ice-on slope",
-      ice_off_slope = "Ice-off slope"
-    ),
-    cluster = factor(cluster)
-  ) %>%
-  st_drop_geometry()
-
-# Kruskal–Wallis per facet
-kw_sl <- ice_slope_long %>%
-  group_by(event) %>%
-  kruskal_test(value ~ cluster) %>%
-  mutate(p_label = paste0("KW p = ", signif(p, 3))) %>%
-  ungroup()
-
-# Dunn post-hoc with BH correction (keep `event`)
-dunn_sl <- ice_slope_long %>%
-  group_by(event) %>%
-  dunn_test(value ~ cluster, p.adjust.method = "BH") %>%
-  ungroup() %>%
-  add_significance("p.adj")
-
-# Y positions for brackets per facet
-ypos_sl <- ice_slope_long %>%
-  group_by(event) %>%
-  summarise(
-    ymin = min(value, na.rm = TRUE),
-    ymax = max(value, na.rm = TRUE),
-    .groups = "drop"
-  ) %>%
-  mutate(.y_offset = (ymax - ymin) * 0.08)
-
-# Build annotation table for ggpubr
-stat_sl <- dunn_sl %>%
-  left_join(ypos_sl, by = "event") %>%
-  group_by(event) %>%
-  arrange(p.adj, .by_group = TRUE) %>%
-  mutate(y.position = ymax + row_number() * .y_offset) %>%
-  ungroup() %>%
-  transmute(
-    event,
-    group1,
-    group2,
-    p.adj,
-    p.adj.signif,
-    y.position
-  )
-
-# reorder explicitly
-kw_sl <- kw_sl %>%
-  mutate(event = factor(event, levels = c("Ice-on slope", "Ice-off slope"))) %>%
-  arrange(event)
-
-# rebuild subtitle in correct order
-subtitle_text <- paste(kw_sl$event, kw_sl$p_label) |>
-  paste(collapse = "   |   ")
-
-# put labels just to the right of the last cluster
-x_right <- length(levels(factor(ice_slope_long$cluster))) + 0.45
-
-# facet-specific vertical labels (2 per facet = 4 total)
-ann_sl <- tribble(
-  ~event          , ~x      , ~y   , ~label            , ~hjust , ~vjust ,
-  "Ice-on slope"  , x_right , Inf  , "Later ice-on"    ,  1.05  , 0.5    ,
-  "Ice-on slope"  , x_right , -Inf , "Earlier ice-on"  , -0.05  , 0.5    ,
-  "Ice-off slope" , x_right , Inf  , "Later ice-off"   ,  1.05  , 0.5    ,
-  "Ice-off slope" , x_right , -Inf , "Earlier ice-off" , -0.05  , 0.5
-)
-
-# ---- facet-specific background shading ----
-# Ice-on: later = red (y>0), earlier = blue (y<0)  [KEEP AS IS]
-# Ice-off: later = blue (y>0), earlier = red (y<0) [FLIP]
-shade_on_pos <- tibble(event = "Ice-on slope", ymin = 0, ymax = Inf)
-shade_on_neg <- tibble(event = "Ice-on slope", ymin = -Inf, ymax = 0)
-shade_off_pos <- tibble(event = "Ice-off slope", ymin = 0, ymax = Inf)
-shade_off_neg <- tibble(event = "Ice-off slope", ymin = -Inf, ymax = 0)
-
-p_sl <- ggplot(ice_slope_long, aes(x = cluster, y = value, fill = cluster)) +
-
-  # Ice-on shading (unchanged)
-  geom_rect(
-    data = shade_on_pos,
-    aes(xmin = -Inf, xmax = Inf, ymin = ymin, ymax = ymax),
-    inherit.aes = FALSE,
-    fill = "red",
-    alpha = 0.08
-  ) +
-  geom_rect(
-    data = shade_on_neg,
-    aes(xmin = -Inf, xmax = Inf, ymin = ymin, ymax = ymax),
-    inherit.aes = FALSE,
-    fill = "blue",
-    alpha = 0.08
-  ) +
-
-  # Ice-off shading (flipped)
-  geom_rect(
-    data = shade_off_pos,
-    aes(xmin = -Inf, xmax = Inf, ymin = ymin, ymax = ymax),
-    inherit.aes = FALSE,
-    fill = "blue",
-    alpha = 0.08
-  ) +
-  geom_rect(
-    data = shade_off_neg,
-    aes(xmin = -Inf, xmax = Inf, ymin = ymin, ymax = ymax),
-    inherit.aes = FALSE,
-    fill = "red",
-    alpha = 0.08
-  ) +
-
-  geom_hline(yintercept = 0, linewidth = 0.4, alpha = 0.6) +
-
-  geom_boxplot(alpha = 1, outlier.shape = 21, outlier.fill = "white") +
-
-  facet_wrap(~ factor(event, c("Ice-on slope", "Ice-off slope"))) +
-
-  scale_fill_manual(
-    values = cluster_cols,
-    name = "Cluster",
-    labels = cluster_label_map[names(cluster_cols)]
-  ) +
-  scale_x_discrete(labels = cluster_label_map) +
-
-  labs(
-    title = "Variation in ice-on and ice-off slopes",
-    subtitle = subtitle_text,
-    x = "Cluster",
-    y = "Sen’s slope (days/decade)"
-  ) +
-
-  coord_cartesian(clip = "off") +
-  theme_minimal(base_size = 14) +
-  theme(
-    legend.position = "bottom",
-    strip.text = element_text(face = "bold"),
-    panel.grid.major.x = element_blank(),
-    plot.margin = margin(10, 75, 10, 10)
-  ) +
-
-  stat_pvalue_manual(
-    data = stat_sl,
-    label = "p.adj.signif",
-    y.position = "y.position",
-    xmin = "group1",
-    xmax = "group2",
-    tip.length = 0.01,
-    bracket.size = 0.5,
-    inherit.aes = FALSE
-  ) +
-
-  geom_text(
-    data = ann_sl,
-    aes(x = x, y = y, label = label, hjust = hjust, vjust = vjust),
-    angle = 90,
-    size = 4.5,
-    inherit.aes = FALSE,
-    show.legend = FALSE
-  )
-
-p_sl
+sessionInfo()
 ```
-
-Plotting the distribution of season-mid slopes (the middle date between ice-on and ice-off dates) across clusters using boxplots and statistical tests to identify significant differences between clusters.
-
-```{r}
-# | message: false
-# | warning: false
-# | fig.width: 10
-# | fig.height: 8
-# | fig.align: "center"
-
-
-# Season-mid slope plot (KW + Dunn, ggpubr brackets)
-mid_df <- ice_sf_sd %>%
-  st_drop_geometry() %>%
-  mutate(cluster = factor(cluster)) %>%
-  select(cluster, season_mid_slope) %>%
-  rename(value = season_mid_slope)
-
-# KW
-kw_mid <- mid_df %>%
-  kruskal_test(value ~ cluster) %>%
-  mutate(p_label = paste0("KW p = ", signif(p, 3)))
-
-# Dunn post-hoc with BH correction
-dunn_mid <- mid_df %>%
-  dunn_test(value ~ cluster, p.adjust.method = "BH") %>%
-  add_significance("p.adj")
-
-# y-positions for brackets
-ypos_mid <- mid_df %>%
-  summarise(
-    ymin = min(value, na.rm = TRUE),
-    ymax = max(value, na.rm = TRUE)
-  ) %>%
-  mutate(.y_offset = (ymax - ymin) * 0.08)
-
-stat_mid <- dunn_mid %>%
-  mutate(event = "Season-mid slope") %>% # for a consistent label in the subtitle
-  crossing(ypos_mid) %>%
-  arrange(p.adj) %>%
-  group_by(event) %>%
-  mutate(y.position = ymax + row_number() * .y_offset) %>%
-  ungroup() %>%
-  transmute(
-    group1,
-    group2,
-    p.adj,
-    p.adj.signif,
-    y.position
-  )
-
-subtitle_mid <- paste0("Season-mid slope: ", kw_mid$p_label)
-
-# helper: numeric x-position just beyond last cluster level
-x_right <- length(levels(mid_df$cluster)) + 0.45
-
-p_mid <- ggplot(mid_df, aes(x = cluster, y = value, fill = cluster)) +
-
-  annotate(
-    "rect",
-    xmin = -Inf,
-    xmax = Inf,
-    ymin = 0,
-    ymax = Inf,
-    fill = "red",
-    alpha = 0.08
-  ) +
-  annotate(
-    "rect",
-    xmin = -Inf,
-    xmax = Inf,
-    ymin = -Inf,
-    ymax = 0,
-    fill = "blue",
-    alpha = 0.08
-  ) +
-  geom_hline(yintercept = 0, linewidth = 0.4, alpha = 0.6) +
-
-  geom_boxplot(alpha = 1, outlier.shape = 21, outlier.fill = "white") +
-
-  scale_fill_manual(
-    values = cluster_cols,
-    name = "Cluster",
-    labels = cluster_label_map[names(cluster_cols)]
-  ) +
-  scale_x_discrete(labels = cluster_label_map) +
-
-  labs(
-    title = "Variation in season-mid slopes",
-    subtitle = subtitle_mid,
-    x = "Cluster",
-    y = "Sen’s slope (days/decade)"
-  ) +
-
-  # allow drawing outside panel + add right margin for the vertical labels
-  coord_cartesian(clip = "off") +
-  theme_minimal(base_size = 14) +
-  theme(
-    legend.position = "bottom",
-    panel.grid.major.x = element_blank(),
-    plot.margin = margin(10, 40, 10, 10) # top, right, bottom, left
-  ) +
-
-  stat_pvalue_manual(
-    data = stat_mid,
-    label = "p.adj.signif",
-    y.position = "y.position",
-    xmin = "group1",
-    xmax = "group2",
-    tip.length = 0.01,
-    bracket.size = 0.5,
-    inherit.aes = FALSE
-  ) +
-
-  # vertical text placed just outside last x level, but within expanded margin
-  annotate(
-    "text",
-    x = x_right,
-    y = Inf,
-    label = "Later ice season",
-    angle = 90,
-    hjust = 1.05,
-    vjust = 0.5,
-    size = 4.5
-  ) +
-  annotate(
-    "text",
-    x = x_right,
-    y = -Inf,
-    label = "Earlier ice season",
-    angle = 90,
-    hjust = -0.05,
-    vjust = 0.5,
-    size = 4.5
-  )
-
-
-p_mid
-```
-
-# Local Scale Analysis
-
-the following dataset is required for local scale analysis:
-
-```{r}
-#| message: false
-#| warning: false
-
-# set the working directory to the project root.
-setwd(here::here())
-# This dataset has the ice phenology data (number of days frozen) for all the lakes in the study area with local scale predictors.
-model_df_ice_dur <- read_csv("data/ice_dur_ml.csv") %>% na.omit() %>% 
-  rename(Shore_dev = lake_shorelinedevfactor, lake_area = lake_area_km2)
-```
-
-## Random forest regression model with spatio-temporal cross-validation
-
-The following code performs a grid search with spatio-temporal cross-validation for hyperparameter tuning of the random forest regression model. The code creates spatial folds based on the locations of the lakes, divides the timeline into time-folds, and then performs a spatio-temporal group test split to create training and testing datasets. Finally, it trains an auto-tuned random forest regression model using the defined spatio-temporal cross-validation strategy.
-
-```{r}
-#| message: false
-#| warning: false
-#| results: hide
-
-ice_dur_loations <- sf::st_as_sf(model_df_ice_dur %>% select(lon,lat), coords = c("lon", "lat"), crs = 4326)
-set.seed(2332)
-ice_dur_spatial_segments <- cv_spatial(x = ice_dur_loations,
-                                      size = 100000, # size of the blocks in metres
-                                      k = 10, # number of folds
-                                      hexagon = TRUE, # use hexagonal blocks
-                                      selection = "random", # random blocks-to-fold
-                                      iteration = 100, # to find evenly dispersed folds
-                                      biomod2 = F,
-                                      seed = 20086, plot = F)
-
-
-# Attching the spatial folds
-ice_dur_lakes_spatial <-  model_df_ice_dur %>% 
-  mutate(space_id = ice_dur_spatial_segments[["folds_ids"]])%>% select(lagoslakeid,year:lake_area,space_id)
-
-#Randomizing rows
-set.seed(7834)  
-ice_dur_lakes_spatial_random_row <- ice_dur_lakes_spatial[sample(nrow(ice_dur_lakes_spatial)), ]
-
-# Dividing the timeline into 10 equal time-folds
-ice_dur_lakes_spatiotemporal <- ice_dur_lakes_spatial_random_row %>% 
-  arrange(year) %>% mutate(time_quantile = ntile(year, 10)) 
-
-
-# Spacetime group test split with randomly taking 20% of data from each combination
-ice_dur_lakes_spatiotemporal_test <- ice_dur_lakes_spatiotemporal %>%
-  group_by(space_id,time_quantile) %>%
-  slice_sample(prop = 0.20) %>%
-  ungroup() 
-
-# rest of the data (Training set)
-ice_dur_lakes_spatiotemporal_train <- ice_dur_lakes_spatiotemporal %>%
-  anti_join(ice_dur_lakes_spatiotemporal_test, by = NULL)
-
-future::plan("multisession")
-
-# Define task and learner
-tsk_ice_dur = TaskRegrST$new(ice_dur_lakes_spatiotemporal_train %>% select(-year,-lagoslakeid), id = "ice_dur_task",
-                            target = "ice_dur",coords_as_features = FALSE,
-                            coordinate_names = c("lon", "lat"), crs = 4326)
-
-tsk_ice_dur$set_col_roles("time_quantile", roles = "time")
-tsk_ice_dur$set_col_roles("space_id", roles = "space")
-
-
-lrn_rf <- lrn("regr.ranger",mtry  = to_tune(2:5),
-              num.trees = to_tune(100,600))
-
-
-tnr_grid_search = tnr("grid_search", resolution = 5, batch_size = 10)
-
-# re-sampling strategy
-rsmp_cv5 <- rsmp("sptcv_cstf", folds = 10)
-
-
-ice_dur_rf_at_model = auto_tuner(
-  tuner = tnr_grid_search,
-  learner = lrn_rf,
-  resampling = rsmp_cv5
-)
-
-ice_dur_pseudo_split = mlr3::partition(tsk_ice_dur, ratio = 0.99999999999999)
-
-```
-
-Note: The following code takes a while to run as it trains the random forest regression model using the defined spatio-temporal cross-validation strategy. For faster execution, skip the following model training code chunk and load the pre-trained model from the RDS file.
-
-```{r}
-#| message: false
-#| warning: false
-#| eval: false
-
-# Run the model training with the defined spatio-temporal cross-validation strategy.
-set.seed(2723)
-ice_dur_rf_at_model$train(tsk_ice_dur, row_ids = ice_dur_pseudo_split$train)
-
-# Save the trained model for later use in variable importance and partial dependence analyses.
-saveRDS(ice_dur_rf_at_model, 'data/model/rf_dur_model.rds')
-```
-
-Run variable importance and partial dependence plot analyses to understand the influence of different predictors on ice duration. The following code takes a while to run as it computes permutation importance for individual variables and grouped variables, as well as partial dependence plots for several predictors. The results are saved as RDS files for later use in plotting and analysis.
-
-```{r}
-#| message: false
-#| warning: false
-#| eval: false
-
-ice_dur_rf <- ice_dur_rf_at_model$model$learner
-x_test <- ice_dur_lakes_spatiotemporal_test %>% 
-  select(-c(year,lagoslakeid,ice_dur,time_quantile,space_id,lat,lon))
-y_test <- ice_dur_lakes_spatiotemporal_test[["ice_dur"]]
-x_train <- ice_dur_lakes_spatiotemporal_train %>% 
-  select(-c(year,lagoslakeid,ice_dur,time_quantile,space_id,lat,lon))
-
-# Create DALEX explainer for the random forest model
-explainer_rf <- DALEX::explain(
-  model            = ice_dur_rf,
-  data             = x_test,
-  y                = y_test,
-  label            = "RF_ice_dur",
-  verbose          = FALSE
-)
-
-# Permutation importance: individual variables
-set.seed(42)
-vi_indiv <- DALEX::model_parts(
-  explainer = explainer_rf,
-  type      = "difference",  # RMSE increase
-  B         = 50
-)
-
-# Grouped permutation importance (edit names to match your columns)
-grouped_vars <- list(
-  meteo  = intersect(c("tave", "precip", "cloud"), colnames(x_test)),
-  land   = intersect(c("Developed", "Planted_Cultivated", "Forest"), colnames(x_test)),
-  morpho = intersect(c("lake_area", "shore_len", "Shore_dev"), colnames(x_test))
-)
-
-set.seed(43)
-vi_grouped <- DALEX::model_parts(
-  explainer       = explainer_rf,
-  type            = "difference",
-  B               = 50,
-  variable_groups = grouped_vars
-)
-
-# Partial dependence plot for all predictors
-pd_dev_dur <- pdp::partial(
-  object          = ice_dur_rf,        # mlr3 LearnerRegrRanger
-  pred.var        = "Developed",
-  train           = x_train,
-  type = "regression",
-  grid.resolution = 40
-)
-
-pd_pc_dur <- pdp::partial(
-  object          = ice_dur_rf,        # mlr3 LearnerRegrRanger
-  pred.var        = "Planted_Cultivated",
-  train           = x_train,
-  type = "regression",
-  grid.resolution = 40
-)
-
-pd_fr_dur <- pdp::partial(
-  object          = ice_dur_rf,        # mlr3 LearnerRegrRanger
-  pred.var        = "Forest",
-  train           = x_train,
-  type = "regression",
-  grid.resolution = 40
-)
-
-pd_tave_dur <- pdp::partial(
-  object          = ice_dur_rf,        # mlr3 LearnerRegrRanger
-  pred.var        = "tave",
-  train           = x_train,
-  type = "regression",
-  grid.resolution = 40
-)
-pd_precip_dur <- pdp::partial(
-  object          = ice_dur_rf,        # mlr3 LearnerRegrRanger
-  pred.var        = "precip",
-  train           = x_train,
-  type = "regression",
-  grid.resolution = 40
-)
-
-pd_cloud_dur <- pdp::partial(
-  object          = ice_dur_rf,        # mlr3 LearnerRegrRanger
-  pred.var        = "cloud",
-  train           = x_train,
-  type = "regression",
-  grid.resolution = 40
-)
-
-pd_depth_dur <- pdp::partial(
-  object          = ice_dur_rf,        # mlr3 LearnerRegrRanger
-  pred.var        = "shore_len",
-  train           = x_train,
-  type = "regression",
-  grid.resolution = 40
-)
-pd_shore_dur <- pdp::partial(
-  object          = ice_dur_rf,        # mlr3 LearnerRegrRanger
-  pred.var        = "Shore_dev",
-  train           = x_train,
-  type = "regression",
-  grid.resolution = 40
-)
-
-pd_vol_dur <- pdp::partial(
-  object          = ice_dur_rf,        # mlr3 LearnerRegrRanger
-  pred.var        = "lake_area",
-  train           = x_train,
-  type = "regression",
-  grid.resolution = 40
-)
-
-# Saving variable importance and partial dependence objects for later use in plotting and analysis
-saveRDS(vi_indiv, 'data/model/vi_indiv.rds')
-saveRDS(vi_grouped, 'data/model/vi_grouped.rds')
-saveRDS(pd_dev_dur, 'data/model/pd_dev_dur.rds')
-saveRDS(pd_pc_dur, 'data/model/pd_pc_dur.rds')
-saveRDS(pd_fr_dur, 'data/model/pd_fr_dur.rds')
-saveRDS(pd_tave_dur, 'data/model/pd_tave_dur.rds')
-saveRDS(pd_precip_dur, 'data/model/pd_precip_dur.rds')
-saveRDS(pd_cloud_dur, 'data/model/pd_cloud_dur.rds')
-saveRDS(pd_depth_dur, 'data/model/pd_depth_dur.rds')
-saveRDS(pd_shore_dur, 'data/model/pd_shore_dur.rds')
-saveRDS(pd_vol_dur, 'data/model/pd_vol_dur.rds')
-```
-
-Load the trained model and explore model performance, the variable importance, and partial dependence plots to understand the influence of different predictors on ice duration.
-
-If faster execution is desired, the following code can be run without re-training the model and re-computing variable importance and partial dependence plots, as it loads the previously saved RDS files.
-
-```{r}
-#| message: false
-#| warning: false
-#| 
-# set the working directory to the project root.
-setwd(here::here())
-
-# Load the trained random forest model and the variable importance and partial dependence plot objects for later use in plotting and analysis.
-ice_dur_rf_at_model <- readRDS('data/model/rf_dur_model.rds')
-vi_indiv <- readRDS('data/model/vi_indiv.rds')
-vi_grouped <- readRDS('data/model/vi_grouped.rds')
-pd_dev_dur <- readRDS('data/model/pd_dev_dur.rds')
-pd_pc_dur <- readRDS('data/model/pd_pc_dur.rds')
-pd_fr_dur <- readRDS('data/model/pd_fr_dur.rds')
-pd_tave_dur <- readRDS('data/model/pd_tave_dur.rds')
-pd_precip_dur <- readRDS('data/model/pd_precip_dur.rds')
-pd_cloud_dur <- readRDS('data/model/pd_cloud_dur.rds')
-pd_depth_dur <- readRDS('data/model/pd_depth_dur.rds')
-pd_shore_dur <- readRDS('data/model/pd_shore_dur.rds')
-pd_vol_dur <- readRDS('data/model/pd_vol_dur.rds')
-
-```
-
-## Visualize model performance, variable importance and partial dependence plots.
-
-Model performance: The following code evaluates the performance of the random forest regression model on the test set by calculating R-squared, RMSE, and MAE metrics. It also creates a scatter plot of predicted vs. observed ice duration values with a 1:1 line, regression line, and annotations for the performance metrics.
-
-```{r}
-
-#| message: false
-#| warning: false
-#| results: "hide"
-#| fig.width: 10
-#| fig.height: 8
-#| fig.align: "center"
-
-# Predict on the test set
-vals <- ice_dur_rf_at_model$predict_newdata(ice_dur_lakes_spatiotemporal_test)
-out <- data.frame(cbind(vals$response,vals$truth))
-out <- out %>% rename(response = X1,truth = X2)
-
-# Calculate performance metrics: Create a scatter plot of predicted vs. observed ice duration values with a 1:1 line, regression line, and annotations for R-squared, RMSE, and MAE.
-
-###### modified from: https://www.pluralsight.com/guides/linear-lasso-and-ridge-regression-with-r #########
-
-eval_results <- function(true, predicted) {
-  SSE <- sum((predicted - true)^2)
-  SST <- sum((true - mean(true))^2)
-  R_square <- 1 - SSE / SST
-  RMSE = sqrt(SSE/length(true))
-  MAE = sum(abs(true - predicted))/length(true)
-  
-  
-  # Model performance metrics
-  tibble(RSquare = R_square,
-         RMSE = RMSE,
-         MAE = MAE)
-}
-
-#######
-
-r_sq <-eval_results(out$truth,out$response)[,1]
-rmse_ice_dur <- eval_results(out$truth,out$response)[,2]
-mae_ice_dur <- eval_results(out$truth,out$response)[,3]
-
-model_performance <- out %>%
-  ggplot(aes(response, truth))+
-  geom_point(aes(fill = "Data"))+
-  geom_smooth(method = "lm", se=FALSE, aes(color = "Fit"))+
-  stat_regline_equation(label.x= -110+150, label.y=148+30, color = "Maroon")+
-  stat_cor(aes(label=..rr.label..), label.x=-110+150, label.y=139+30, color = "Maroon")+
-  geom_abline(intercept = 0, col = "Blue", size = .8)+
-  annotate(geom="text", x= -100+150, y=174+30, label= print(paste0("MAE = ", round(mae_ice_dur, 2))),
-           color="Maroon")+
-  annotate(geom="text", x= -100+150, y=161+30, label=print(paste0("RMSE = ", round(rmse_ice_dur, 2))),
-           color="Maroon")+
-  labs(x= "Predicted dates",y= "Observed dates", fill = "", col="", title = "Ice duration model")+
-  theme(
-    axis.text = element_text(size = rel(1.5)),
-    axis.title.y = element_text(size = rel(2)),
-    axis.title.x = element_text(size = rel(2)),
-    legend.title = element_text( size = 17,vjust = .5),
-    legend.text = element_text(size = 14),
-    plot.title = element_text(size=22))+
-  scale_color_manual( values = c("Fit" = "red",
-                                 "X = Y" = "blue"))
-
-model_performance
-```
-
-Create variable importance plots for individual variables and grouped variables, showing both the mean RMSE loss and the distribution of RMSE loss across permutations. The following code processes the variable importance results to create bar plots with overlaid boxplots for individual variables and grouped variables, and customizes the appearance of the plots.
-
-```{r}
-
-# | message: false
-# | warning: false
-# | fig.width: 10
-# | fig.height: 30
-# | fig.align: "center"
-
-vi_bar <- as_tibble(vi_indiv) %>%
-  filter(!variable %in% c("_full_model_", "_baseline_")) %>%
-  group_by(variable) %>%
-  summarise(dropout_mean = mean(dropout_loss, na.rm = TRUE),
-            .groups = "drop") %>%
-  mutate(
-    variable_pretty = recode(
-      variable,
-      tave               = "Air temperature",
-      precip             = "Precipitation",
-      cloud              = "Cloud cover",
-      Forest             = "Forest cover",
-      Developed          = "Developed land",
-      Planted_Cultivated = "Cultivated land",
-      lake_area          = "Lake area",
-      shore_len          = "Shoreline length",
-      Shore_dev          = "Shoreline dev",
-      .default           = variable
-    ),
-    # order by mean importance
-    variable_pretty = fct_reorder(variable_pretty, dropout_mean)
-  )
-
-# Full permutation data for boxplots(keep variable names and join pretty labels)
-vi_box <- as_tibble(vi_indiv) %>%
-  filter(!variable %in% c("_full_model_", "_baseline_")) %>%
-  left_join(select(vi_bar, variable, variable_pretty), by = "variable") %>%
-  mutate(
-    # ensure same factor order as in vi_bar
-    variable_pretty = factor(variable_pretty,
-                             levels = levels(vi_bar$variable_pretty))
-  )
-
-# Plot: bars + overlaid box & whiskers for individual variable importance
-p_ind <- ggplot() +
-  # bars (mean RMSE loss)
-  geom_col(
-    data = vi_bar,
-    aes(x = dropout_mean, y = variable_pretty),
-    fill  = "steelblue",
-    alpha = 0.4,
-    width = 0.7
-  ) +
-  # box & whiskers over the bars (distribution across permutations)
-  geom_boxplot(
-    data = vi_box,
-    aes(x = dropout_loss, y = variable_pretty),
-    width        = 0.3,
-    fill         = NA,
-    colour       = "navy",
-    outlier.size = 0.7
-  ) +
-  labs(
-    title    = "Ice-duratuion model permutation importance",
-    x        = "RMSE loss after 50 permutations",
-    y        = NULL
-  ) +
-  theme(
-    axis.text = element_text(size = rel(1.5)),
-    axis.title.y = element_text(size = rel(2)),
-    axis.title.x = element_text(size = rel(2)),
-    legend.title = element_text( size = 17,vjust = .5),
-    legend.text = element_text(size = 14),
-    plot.title = element_text(size=22))
-
-
-# Bars (mean RMSE loss) for groups of variables (meteorology, land cover, morphology)
-vi_group_bar <- as_tibble(vi_grouped) %>%
-  filter(!variable %in% c("_full_model_", "_baseline_")) %>%
-  group_by(variable) %>%
-  summarise(
-    dropout_mean = mean(dropout_loss, na.rm = TRUE),
-    .groups      = "drop"
-  ) %>%
-  mutate(
-    variable_pretty = recode(
-      variable,
-      meteo  = "Meteorology",
-      land   = "Land cover",
-      morpho = "Morphology",
-      .default = variable
-    ),
-    variable_pretty = fct_reorder(variable_pretty, dropout_mean)
-  )
-
-# Full permutation data for boxplots (grouped variables)
-vi_group_box <- as_tibble(vi_grouped) %>%
-  filter(!variable %in% c("_full_model_", "_baseline_")) %>%
-  left_join(select(vi_group_bar, variable, variable_pretty), by = "variable") %>%
-  mutate(
-    variable_pretty = factor(
-      variable_pretty,
-      levels = levels(vi_group_bar$variable_pretty)
-    )
-  )
-
-# Plot: bars + overlaid box & whiskers for grouped variable importance
-p_group <- ggplot() +
-  # bars (mean RMSE loss)
-  geom_col(
-    data  = vi_group_bar,
-    aes(x = dropout_mean, y = variable_pretty),
-    fill  = "steelblue",
-    alpha = 0.4,
-    width = 0.7
-  ) +
-  # box & whiskers (distribution across permutations)
-  geom_boxplot(
-    data        = vi_group_box,
-    aes(x = dropout_loss, y = variable_pretty),
-    width       = 0.4,
-    fill        = NA,
-    colour      = "navy",
-    outlier.size = 0.7
-  ) +
-  labs(
-    title = "Ice-duration model permutation importance (groups)",
-    x     = "RMSE loss after 50 permutations",
-    y     = NULL
-  )+
-  theme(
-    axis.text = element_text(size = rel(1.5)),
-    axis.title.y = element_text(size = rel(2)),
-    axis.title.x = element_text(size = rel(2)),
-    legend.title = element_text( size = 17,vjust = .5),
-    legend.text = element_text(size = 14),
-    plot.title = element_text(size=22))
-
-
-p_ind + p_group + plot_layout(ncol = 1, heights = c(1, 0.6))
-
-```
-
-Create partial dependence plots for the all predictors (e.g., developed land %, cultivated land %, forest cover, air temperature, etc.) to visualize how changes in these predictors influence the predicted ice duration.
-
-```{r}
-#| message: false
-#| warning: false
-#| fig.width: 20
-#| fig.height: 20
-#| fig.align: "center" 
-
-# partial dependence plot data for quantiles of predictors in the training set (for vertical lines in the plots)
-ice_dur_pdp_quant <- ice_dur_lakes_spatiotemporal_train %>% 
-  select(-c(year,lagoslakeid,ice_dur,time_quantile,space_id,lat,lon))
-
-# developed land % partial dependence plot
-dev_pdp_plot <- pd_dev_dur %>% mutate(state = "Ice-Duration") %>% 
-  rename("Ice duration (days)" = yhat, "Developed land %" = Developed)
-
-q_dev_ice_dur <- tibble(
-  x = as.numeric(quantile(ice_dur_pdp_quant$Developed, 
-                          probs = seq(0, 1, 0.1), na.rm = TRUE)))
-
-
-pdp_dev <- dev_pdp_plot %>% ggplot(aes(`Developed land %`,`Ice duration (days)`, colour = state))+
-  geom_line(linewidth = 3)+
-  scale_color_manual(values = c("#005AB5"))+
-  scale_y_continuous(breaks=seq(94,224,2))+
-  geom_segment(data = q_dev_ice_dur, aes(x = x, xend = x, y = 121, yend = 121.5),
-               color = "#005AB5", linetype = "solid", linewidth = 1)+
-  geom_segment(aes(x = 0, xend = max(q_dev_ice_dur$x), y = 121.25, yend = 121.25),
-               color = "#005AB5", linetype = "solid", linewidth = 0.5)+
-  scale_x_continuous(breaks=seq(0,100,20))+
-  labs(y = "Ice duration (days)",
-       x = "Developed land %",
-       color = "Event")+
-  theme(axis.text.x = element_text(size = rel(1.5)),
-        axis.text.y = element_text(size = rel(1.5)),
-        axis.title.y = element_text(size = rel(2), angle = 90),
-        axis.title.x = element_text(size = rel(2)),
-        legend.title = element_text( size = 17,vjust = .5),
-        legend.text = element_text(size = 14),
-        plot.title = element_text(size=22, face = "bold", hjust = 0.005),
-        plot.subtitle = element_text(size=18, hjust = 0.005),
-        panel.background = element_rect(fill = "#f9f7f3", color = "black"),
-        panel.grid.major.y = element_line(color = "grey"),
-        panel.grid.minor.y = element_line(color = "lightgrey"),
-        panel.grid.major.x = element_line(color = "lightgrey"),
-        panel.grid.minor.x = element_line(color = "#f9f7f3"),
-        legend.position = "none")
-
-# Planted cultivated land % partial dependence plot
-pc_pdp_plot <- pd_pc_dur %>% mutate(state = "Ice-on") %>% 
-  rename("Ice duration (days)" = yhat, "Planted and Cultivated land %" = Planted_Cultivated)
-
-q_pc_ice_dur <- tibble(
-  x = as.numeric(quantile(ice_dur_pdp_quant$Planted_Cultivated, 
-                          probs = seq(0, 1, 0.1), na.rm = TRUE)))
-
-
-pdp_pc <- pc_pdp_plot %>% ggplot(aes(`Planted and Cultivated land %`,`Ice duration (days)`, colour = state))+
-  geom_line(linewidth = 3)+
-  scale_color_manual(values = c("#005AB5"))+
-  scale_y_continuous(breaks=seq(94,224,1))+
-    ylim(c(125.45,128))+
-  geom_segment(data = q_pc_ice_dur, aes(x = x, xend = x, y = 125.55, yend = 125.45),
-               color = "#005AB5", linetype = "solid", linewidth = 1)+
-  geom_segment(aes(x = 0, xend = max(q_pc_ice_dur$x), y = 125.5, yend = 125.5),
-               color = "#005AB5", linetype = "solid", linewidth = 0.5)+
-  scale_x_continuous(breaks=seq(0,100,20))+
-  labs(y = " ",
-       x = "Planted and cultivated land %",
-       color = "Event")+
-  theme(axis.text.x = element_text(size = rel(1.5)),
-        axis.text.y = element_text(size = rel(1.5)),
-        axis.title.y = element_text(size = rel(2), angle = 90),
-        axis.title.x = element_text(size = rel(2)),
-        legend.title = element_text( size = 17,vjust = .5),
-        legend.text = element_text(size = 14),
-        plot.title = element_text(size=22, face = "bold", hjust = 0.005),
-        plot.subtitle = element_text(size=18, hjust = 0.005),
-        panel.background = element_rect(fill = "#f9f7f3", color = "black"),
-        panel.grid.major.y = element_line(color = "grey"),
-        panel.grid.minor.y = element_line(color = "lightgrey"),
-        panel.grid.major.x = element_line(color = "lightgrey"),
-        panel.grid.minor.x = element_line(color = "#f9f7f3"),
-        legend.position = "none")
-
-# Forest cover % partial dependence plot
-fr_pdp_plot <- pd_fr_dur %>% mutate(state = "Ice-on") %>% 
-  rename("Ice duration (days)" = yhat, "Forest land %" = Forest)
-
-q_fr_ice_dur <- tibble(
-  x = as.numeric(quantile(ice_dur_pdp_quant$Forest, 
-                          probs = seq(0, 1, 0.1), na.rm = TRUE)))
-
-
-pdp_fr <- fr_pdp_plot %>% ggplot(aes(`Forest land %`,`Ice duration (days)`, colour = state))+
-  geom_line(linewidth = 3)+
-  scale_color_manual(values = c("#005AB5"))+
-  scale_y_continuous(breaks=seq(94,224,1))+
-  geom_segment(data = q_fr_ice_dur, aes(x = x, xend = x, y = 122.65, yend = 122.85),
-               color = "#005AB5", linetype = "solid", linewidth = 1)+
-  geom_segment(aes(x = 0, xend = max(q_fr_ice_dur$x), y = 122.75, yend = 122.75),
-               color = "#005AB5", linetype = "solid", linewidth = 0.5)+
-  scale_x_continuous(breaks=seq(0,100,20))+
-  labs(y = " ",
-       x = "Forest land %",
-       color = "Event")+
-  theme(axis.text.x = element_text(size = rel(1.5)),
-        axis.text.y = element_text(size = rel(1.5)),
-        axis.title.y = element_text(size = rel(2), angle = 90),
-        axis.title.x = element_text(size = rel(2)),
-        legend.title = element_text( size = 17,vjust = .5),
-        legend.text = element_text(size = 14),
-        plot.title = element_text(size=22, face = "bold", hjust = 0.005),
-        plot.subtitle = element_text(size=18, hjust = 0.005),
-        panel.background = element_rect(fill = "#f9f7f3", color = "black"),
-        panel.grid.major.y = element_line(color = "grey"),
-        panel.grid.minor.y = element_line(color = "lightgrey"),
-        panel.grid.major.x = element_line(color = "lightgrey"),
-        panel.grid.minor.x = element_line(color = "#f9f7f3"),
-        legend.position = "none")
-
-# Temperature partial dependence plot
-tave_pdp_plot <- pd_tave_dur %>% mutate(state = "Ice-on") %>% 
-  rename("Ice duration (days)" = yhat, "Average temperature" = tave)
-
-q_tave_ice_dur <- tibble(
-  x = as.numeric(quantile(ice_dur_pdp_quant$tave, 
-                          probs = seq(0, 1, 0.1), na.rm = TRUE)))
-
-
-pdp_tave <- tave_pdp_plot %>% ggplot(aes(`Average temperature`,`Ice duration (days)`, colour = state))+
-  geom_line(linewidth = 3)+
-  scale_color_manual(values = c("#005AB5"))+
-  scale_y_continuous(breaks=seq(80,224,20))+
-  geom_segment(data = q_tave_ice_dur, aes(x = x, xend = x, y = 80, yend = 84),
-               color = "#005AB5", linetype = "solid", linewidth = 1)+
-  geom_segment(aes(x = -5.25, xend = max(q_tave_ice_dur$x), y = 82, yend = 82),
-               color = "#005AB5", linetype = "solid", linewidth = 0.5)+
-  scale_x_continuous(breaks=seq(-10,20,1))+
-  labs(y = " ",
-       x = expression(paste("Average temperature (", degree, "C)")),
-       color = "Event")+
-  theme(axis.text.x = element_text(size = rel(1.5)),
-        axis.text.y = element_text(size = rel(1.5)),
-        axis.title.y = element_text(size = rel(2), angle = 90),
-        axis.title.x = element_text(size = rel(2)),
-        legend.title = element_text( size = 17,vjust = .5),
-        legend.text = element_text(size = 14),
-        plot.title = element_text(size=22, face = "bold", hjust = 0.005),
-        plot.subtitle = element_text(size=18, hjust = 0.005),
-        panel.background = element_rect(fill = "#f9f7f3", color = "black"),
-        panel.grid.major.y = element_line(color = "grey"),
-        panel.grid.minor.y = element_line(color = "lightgrey"),
-        panel.grid.major.x = element_line(color = "lightgrey"),
-        panel.grid.minor.x = element_line(color = "#f9f7f3"),
-        legend.position = "none")
-
-# Precipitation partial dependence plot
-precip_pdp_plot <- pd_precip_dur %>% 
-  mutate(state = "Ice-on") %>% 
-  rename("Ice duration (days)" = yhat, 
-         "Precipitation (mm/day)" = precip)
-
-q_precip_ice_dur <- tibble(
-  x = as.numeric(quantile(ice_dur_pdp_quant$precip, 
-                          probs = seq(0, 1, 0.1), na.rm = TRUE))
-)
-
-pdp_precip <- precip_pdp_plot %>% 
-  ggplot(aes(`Precipitation (mm/day)`,`Ice duration (days)`, colour = state)) +
-  geom_line(linewidth = 3) +
-  scale_color_manual(values = c("#005AB5")) +
-  scale_y_continuous(breaks = seq(94, 224, 2)) +
-  ylim(c(112.5, 130)) +
-  geom_segment(data = q_precip_ice_dur, 
-               aes(x = x, xend = x, y = 112.5, yend = 113.5),
-               color = "#005AB5", linetype = "solid", linewidth = 1) +
-  geom_segment(aes(x = 19.5, xend = max(q_precip_ice_dur$x), y = 113, yend = 113),
-               color = "#005AB5", linetype = "solid", linewidth = 0.5) +
-  scale_x_continuous(breaks = seq(10, 150, 20)) +
-  labs(y = " ",
-       x = "Precipitation (mm/day)",
-       color = "Event") +
-  theme(axis.text.x = element_text(size = rel(1.5)),
-        axis.text.y = element_text(size = rel(1.5)),
-        axis.title.y = element_text(size = rel(2), angle = 90),
-        axis.title.x = element_text(size = rel(2)),
-        legend.title = element_text(size = 17, vjust = .5),
-        legend.text = element_text(size = 14),
-        plot.title = element_text(size = 22, face = "bold", hjust = 0.005),
-        plot.subtitle = element_text(size = 18, hjust = 0.005),
-        panel.background = element_rect(fill = "#f9f7f3", color = "black"),
-        panel.grid.major.y = element_line(color = "grey"),
-        panel.grid.minor.y = element_line(color = "lightgrey"),
-        panel.grid.major.x = element_line(color = "lightgrey"),
-        panel.grid.minor.x = element_line(color = "#f9f7f3"),
-        legend.position = "none")
-
-# Cloud cover partial dependence plot
-cloud_pdp_plot <- pd_cloud_dur %>% 
-  mutate(state = "Ice-on") %>% 
-  rename("Ice duration (days)" = yhat, 
-         "Cloud cover (%)" = cloud)
-
-q_cloud_ice_dur <- tibble(
-  x = as.numeric(quantile(ice_dur_pdp_quant$cloud, 
-                          probs = seq(0, 1, 0.1), na.rm = TRUE))
-)
-
-pdp_cloud <- cloud_pdp_plot %>% 
-  ggplot(aes(`Cloud cover (%)`,`Ice duration (days)`, colour = state)) +
-  geom_line(linewidth = 3) +
-  scale_color_manual(values = c("#005AB5")) +
-  geom_segment(data = q_cloud_ice_dur, 
-               aes(x = x, xend = x, y = 114.5, yend = 115.5),
-               color = "#005AB5", linetype = "solid", linewidth = 1) +
-  geom_segment(aes(x =  as.numeric(q_cloud_ice_dur[1,1]), xend = max(q_cloud_ice_dur$x), y = 115, yend = 115),
-               color = "#005AB5", linetype = "solid", linewidth = 0.5) +
-  scale_x_continuous(breaks = seq(0, 100, 5)) +
-  labs(y = " ",
-       x = "Cloud cover (%)",
-       color = "Event") +
-  theme(axis.text.x = element_text(size = rel(1.5)),
-        axis.text.y = element_text(size = rel(1.5)),
-        axis.title.y = element_text(size = rel(2), angle = 90),
-        axis.title.x = element_text(size = rel(2)),
-        legend.title = element_text(size = 17, vjust = .5),
-        legend.text = element_text(size = 14),
-        plot.title = element_text(size = 22, face = "bold", hjust = 0.005),
-        plot.subtitle = element_text(size = 18, hjust = 0.005),
-        panel.background = element_rect(fill = "#f9f7f3", color = "black"),
-        panel.grid.major.y = element_line(color = "grey"),
-        panel.grid.minor.y = element_line(color = "lightgrey"),
-        panel.grid.major.x = element_line(color = "lightgrey"),
-        panel.grid.minor.x = element_line(color = "#f9f7f3"),
-        legend.position = "none")+
-  scale_y_continuous(breaks = seq(115, 133, 2))
-
-# Shoreline length partial dependence plot
-shorelen_pdp_plot <- pd_depth_dur %>% 
-  mutate(state = "Ice-on") %>% 
-  rename("Ice duration (days)" = yhat, 
-         "Shoreline length (km)" = shore_len)
-
-q_shorelen_ice_dur <- tibble(
-  x = as.numeric(quantile(ice_dur_pdp_quant$shore_len, 
-                          probs = seq(0, 1, 0.1), na.rm = TRUE))
-)
-
-pdp_shorelen <- shorelen_pdp_plot %>% 
-  ggplot(aes(`Shoreline length (km)`,`Ice duration (days)`, colour = state)) +
-  geom_line(linewidth = 3) +
-  scale_color_manual(values = c("#005AB5")) +
-  scale_y_continuous(breaks = seq(94, 224, 1)) +
-  geom_segment(data = q_shorelen_ice_dur, 
-               aes(x = x, xend = x, y = 122.25, yend = 122.75),
-               color = "#005AB5", linetype = "solid", linewidth = 1) +
-  geom_segment(aes(x = min(q_shorelen_ice_dur$x), 
-                   xend = max(q_shorelen_ice_dur$x), 
-                   y = 122.5, yend = 122.5),
-               color = "#005AB5", linetype = "solid", linewidth = 0.5) +
-  scale_x_continuous(breaks = pretty(range(q_shorelen_ice_dur$x, na.rm = TRUE))) +
-  labs(y = " ",
-       x = "Shoreline length (km)",
-       color = "Event") +
-  theme(axis.text.x = element_text(size = rel(1.5)),
-        axis.text.y = element_text(size = rel(1.5)),
-        axis.title.y = element_text(size = rel(2), angle = 90),
-        axis.title.x = element_text(size = rel(2)),
-        legend.title = element_text(size = 17, vjust = .5),
-        legend.text = element_text(size = 14),
-        plot.title = element_text(size = 22, face = "bold", hjust = 0.005),
-        plot.subtitle = element_text(size = 18, hjust = 0.005),
-        panel.background = element_rect(fill = "#f9f7f3", color = "black"),
-        panel.grid.major.y = element_line(color = "grey"),
-        panel.grid.minor.y = element_line(color = "lightgrey"),
-        panel.grid.major.x = element_line(color = "lightgrey"),
-        panel.grid.minor.x = element_line(color = "#f9f7f3"),
-        legend.position = "none")
-
-# Shoreline development factor partial dependence plot
-shoredev_pdp_plot <- pd_shore_dur %>% 
-  mutate(state = "Ice-on") %>% 
-  rename("Ice duration (days)" = yhat, 
-         "Shoreline development factor" = Shore_dev)
-
-q_shoredev_ice_dur <- tibble(
-  x = as.numeric(quantile(ice_dur_pdp_quant$Shore_dev, 
-                          probs = seq(0, 1, 0.1), na.rm = TRUE))
-)
-
-pdp_shoredev <- shoredev_pdp_plot %>% 
-  ggplot(aes(`Shoreline development factor`,`Ice duration (days)`, colour = state)) +
-  geom_line(linewidth = 3) +
-  scale_color_manual(values = c("#005AB5"))  +
-  geom_segment(data = q_shoredev_ice_dur, 
-               aes(x = x, xend = x, y = 126.55, yend = 126.65),
-               color = "#005AB5", linetype = "solid", linewidth = 1) +
-  geom_segment(aes(x = min(q_shoredev_ice_dur$x), 
-                   xend = max(q_shoredev_ice_dur$x), 
-                   y = 126.6, yend = 126.6),
-               color = "#005AB5", linetype = "solid", linewidth = 0.5) +
-  scale_x_continuous(breaks = pretty(range(q_shoredev_ice_dur$x, na.rm = TRUE))) +
-  labs(y = " ",
-       x = "Shoreline complexity",
-       color = "Event") +
-  theme(axis.text.x = element_text(size = rel(1.5)),
-        axis.text.y = element_text(size = rel(1.5)),
-        axis.title.y = element_text(size = rel(2), angle = 90),
-        axis.title.x = element_text(size = rel(2)),
-        legend.title = element_text(size = 17, vjust = .5),
-        legend.text = element_text(size = 14),
-        plot.title = element_text(size = 22, face = "bold", hjust = 0.005),
-        plot.subtitle = element_text(size = 18, hjust = 0.005),
-        panel.background = element_rect(fill = "#f9f7f3", color = "black"),
-        panel.grid.major.y = element_line(color = "grey"),
-        panel.grid.minor.y = element_line(color = "lightgrey"),
-        panel.grid.major.x = element_line(color = "lightgrey"),
-        panel.grid.minor.x = element_line(color = "#f9f7f3"),
-        legend.position = "none")
-
-# Lake area partial dependence plot
-area_pdp_plot <- pd_vol_dur %>% 
-  mutate(state = "Ice-on") %>% 
-  rename("Ice duration (days)" = yhat, 
-         "Lake area (km²)" = lake_area)
-
-q_area_ice_dur <- tibble(
-  x = as.numeric(quantile(ice_dur_pdp_quant$lake_area, 
-                          probs = seq(0, 1, 0.1), na.rm = TRUE))
-)
-
-pdp_area <- area_pdp_plot %>% 
-  ggplot(aes(`Lake area (km²)`,`Ice duration (days)`, colour = state)) +
-  geom_line(linewidth = 3) +
-  scale_color_manual(values = c("#005AB5")) +
-  scale_y_continuous(breaks = seq(94, 224, 2)) +
-  geom_segment(data = q_area_ice_dur, 
-               aes(x = x, xend = x, y = 119.75, yend = 120.25),
-               color = "#005AB5", linetype = "solid", linewidth = 1) +
-  geom_segment(aes(x = min(q_area_ice_dur$x), 
-                   xend = max(q_area_ice_dur$x), 
-                   y = 120, yend = 120),
-               color = "#005AB5", linetype = "solid", linewidth = 0.5) +
-  scale_x_continuous(breaks = pretty(range(q_area_ice_dur$x, na.rm = TRUE))) +
-  labs(y = " ",
-       x = expression("Lake area (" * km^2 * ")"),
-       color = "Event") +
-  theme(axis.text.x = element_text(size = rel(1.5)),
-        axis.text.y = element_text(size = rel(1.5)),
-        axis.title.y = element_text(size = rel(2), angle = 90),
-        axis.title.x = element_text(size = rel(2)),
-        legend.title = element_text(size = 17, vjust = .5),
-        legend.text = element_text(size = 14),
-        plot.title = element_text(size = 22, face = "bold", hjust = 0.005),
-        plot.subtitle = element_text(size = 18, hjust = 0.005),
-        panel.background = element_rect(fill = "#f9f7f3", color = "black"),
-        panel.grid.major.y = element_line(color = "grey"),
-        panel.grid.minor.y = element_line(color = "lightgrey"),
-        panel.grid.major.x = element_line(color = "lightgrey"),
-        panel.grid.minor.x = element_line(color = "#f9f7f3"),
-        legend.position = "none")
-
-pdp_lgnd <- dev_pdp_plot %>% ggplot(aes(`Developed land %`,`Ice duration (days)`, colour = state))+
-  geom_line(linewidth = 3)+
-  scale_color_manual(labels = c("Ice-duration"),values = c("#005AB5"))+
-  labs(color = " ")+
-  theme(legend.title = element_text( size = 20,vjust = .5),
-        legend.text = element_text(size = 20),
-        panel.background = element_rect(fill = "#f9f7f3", color = "black"),
-        legend.position = "bottom")
-
-legend <- get_legend(pdp_lgnd)
-
-row1 <- (pdp_tave + pdp_precip + pdp_cloud)
-
-row2 <- (pdp_dev + pdp_pc + pdp_fr)
-
-row3 <- (pdp_shoredev+ pdp_shorelen + pdp_area)
-
-rows123 <- row1/row2/row3
-
-ggarrange(rows123,legend,heights = c(5, 0.2),ncol = 1,nrow = 2)
-
-```
-
-end of script\
-end of document
